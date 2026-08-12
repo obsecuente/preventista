@@ -13,7 +13,7 @@ def get_day_view(page: ft.Page, dia_semana: str, viewmodel):
     def update_progress():
         ventas_totales = sum(c.importe_venta for c in viewmodel.clientes_actuales if c.estado_visita == "COMPRO")
         progreso = calcular_progreso_barra(ventas_totales, viewmodel.objetivo_diario)
-        neto = calcular_ganancia_neta(ventas_totales)
+        neto = calcular_ganancia_neta(ventas_totales, viewmodel.porcentaje_comision)
         
         txt_progreso.value = f"Ventas: ${ventas_totales:,.0f} / Objetivo: ${viewmodel.objetivo_diario:,.0f}"
         txt_neto.value = f"Ganancia Neta (Bolsillo): ${neto:,.0f}"

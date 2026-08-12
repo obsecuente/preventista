@@ -1,0 +1,46 @@
+name: Compilar APK Android
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch: # Permite correrlo manualmente
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Descargar el código
+        uses: actions/checkout@v4
+      
+      - name: Instalar Java (JDK 17)
+        uses: actions/setup-java@v3
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+          
+      - name: Instalar Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.0'
+          channel: 'stable'
+          
+      - name: Instalar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          
+      - name: Instalar Flet
+        run: |
+          python -m pip install --upgrade pip
+          pip install flet
+          
+      - name: Compilar la Aplicación (APK)
+        run: flet build apk
+        
+      - name: Subir el APK generado
+        uses: actions/upload-artifact@v4
+        with:
+          name: App_Preventista_Android
+          path: build/apk/**/*.apk

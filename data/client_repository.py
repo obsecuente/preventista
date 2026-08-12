@@ -140,3 +140,30 @@ class ClientRepository:
         cursor.execute("UPDATE clientes SET estado_visita='PENDIENTE', importe_venta=0.0, sincronizado=0, ultima_modificacion=?", (fecha_str,))
         conn.commit()
         conn.close()
+
+    def reiniciar_mes(self):
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM cierres_historicos WHERE tipo='SEMANA'")
+        fecha_str = self._now_str()
+        cursor.execute("UPDATE clientes SET estado_visita='PENDIENTE', importe_venta=0.0, sincronizado=0, ultima_modificacion=?", (fecha_str,))
+        conn.commit()
+        conn.close()
+
+    def get_configuracion(self, clave: str, default_value: str = "") -> str:
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT valor FROM configuraciones WHERE clave = ?", (clave,))
+        res = cursor.fetchone()
+        conn.close()
+        return res[0] if res else default_value
+        
+    def set_configuracion(self, clave: str, valor: str):
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute('''
+            INSERT INTO configuraciones (clave, valor) VALUES (?, ?)
+            ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor
+        ''', (clave, valor))
+        conn.commit()
+        conn.close()

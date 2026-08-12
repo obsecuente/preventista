@@ -40,5 +40,15 @@ def init_db():
             total_neto REAL
         )
     ''')
+    
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS configuraciones (
+        clave TEXT PRIMARY KEY,
+        valor TEXT
+    )''')
+    
+    # Insertar valores por defecto si no existen
+    cursor.execute("INSERT OR IGNORE INTO configuraciones (clave, valor) VALUES ('porcentaje_comision', '5.0')")
+    
     conn.commit()
     conn.close()

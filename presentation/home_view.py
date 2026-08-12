@@ -26,6 +26,28 @@ def get_home_view(page: ft.Page, viewmodel):
         page.dialog.open = True
         page.update()
         
+    def on_reiniciar_mes(e):
+        def confirmar(e):
+            viewmodel.reiniciar_mes()
+            page.dialog.open = False
+            update_dashboard()
+            page.update()
+
+        def cancelar(e):
+            page.dialog.open = False
+            page.update()
+
+        page.dialog = ft.AlertDialog(
+            title=ft.Text("Reiniciar Mes Completo"),
+            content=ft.Text("¿Estás 100% seguro? Esto borrará el historial de ganancias de este mes y devolverá a todos los clientes a $0. ¡No se puede deshacer!"),
+            actions=[
+                ft.TextButton("Cancelar", on_click=cancelar),
+                ft.ElevatedButton("Sí, Borrar Todo", on_click=confirmar, bgcolor=ft.colors.RED_700, color=ft.colors.WHITE)
+            ]
+        )
+        page.dialog.open = True
+        page.update()
+        
     dashboard_container = ft.Column()
 
     def update_dashboard():
@@ -35,8 +57,8 @@ def get_home_view(page: ft.Page, viewmodel):
         ventas_historico = viewmodel.get_historico_mes()
         ventas_mes = ventas_semana + ventas_historico
         
-        neto_semana = calcular_ganancia_neta(ventas_semana)
-        neto_mes = calcular_ganancia_neta(ventas_mes)
+        neto_semana = calcular_ganancia_neta(ventas_semana, viewmodel.porcentaje_comision)
+        neto_mes = calcular_ganancia_neta(ventas_mes, viewmodel.porcentaje_comision)
         
         obj_semanal = viewmodel.objetivo_diario * 5
         obj_mensual = obj_semanal * 4
@@ -46,7 +68,10 @@ def get_home_view(page: ft.Page, viewmodel):
         
         card = ft.Container(
             content=ft.Column([
-                ft.Text("Dashboard Financiero", weight=ft.FontWeight.BOLD, size=20, color=ft.colors.BLUE_900),
+                ft.Row([
+                    ft.Text("Dashboard Financiero", weight=ft.FontWeight.BOLD, size=20, color=ft.colors.BLUE_900),
+                    ft.IconButton(ft.icons.DELETE_FOREVER, icon_color=ft.colors.RED_600, tooltip="Reiniciar Mes", on_click=on_reiniciar_mes)
+                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                 
                 # Semanal
                 ft.Text(f"Semana: ${ventas_semana:,.0f} / ${obj_semanal:,.0f}", weight=ft.FontWeight.BOLD),
@@ -104,10 +129,50 @@ def get_home_view(page: ft.Page, viewmodel):
     )
     botones_dias.append(btn_sabado)
 
+    def on_edit_config(e):
+        tf_comision = ft.TextField(
+            label="Porcentaje de Comisión (%)", 
+            value=str(viewmodel.porcentaje_comision), 
+            keyboard_type=ft.KeyboardType.NUMBER
+        )
+        
+        def save_config(e):
+            try:
+                viewmodel.porcentaje_comision = float(tf_comision.value)
+                update_dashboard()
+                page.dialog.open = False
+                page.update()
+            except ValueError:
+                tf_comision.error_text = "Número inválido"
+                page.update()
+
+        def close_dlg(e):
+            page.dialog.open = False
+            page.update()
+
+        page.dialog = ft.AlertDialog(
+            title=ft.Text("Ajustes Globales"),
+            content=tf_comision,
+            actions=[
+                ft.TextButton("Cancelar", on_click=close_dlg),
+                ft.ElevatedButton("Guardar", on_click=save_config)
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        page.dialog.open = True
+        page.update()
+
     return ft.View(
         "/",
         [
-            ft.AppBar(title=ft.Text("Menú Principal"), bgcolor=ft.colors.BLUE_800, color=ft.colors.WHITE),
+            ft.AppBar(
+                title=ft.Text("Menú Principal"), 
+                bgcolor=ft.colors.BLUE_800, 
+                color=ft.colors.WHITE,
+                actions=[
+                    ft.IconButton(ft.icons.SETTINGS, on_click=on_edit_config, icon_color=ft.colors.WHITE, tooltip="Ajustes")
+                ]
+            ),
             dashboard_container,
             ft.Column(
                 controls=botones_dias,
