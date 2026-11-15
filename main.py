@@ -1,40 +1,166 @@
 import flet as ft
-from data.database import init_db
-from data.client_repository import ClientRepository
-from presentation.viewmodel import PreventaViewModel
-from presentation.home_view import get_home_view
-from presentation.day_view import get_day_view
+import traceback
+
 
 def main(page: ft.Page):
-    page.title = "App Preventa"
-    page.theme_mode = ft.ThemeMode.LIGHT
-    page.window.width = 400
-    page.window.height = 800
-    page.scroll = ft.ScrollMode.HIDDEN
-    
-    init_db()
-    repo = ClientRepository()
-    viewmodel = PreventaViewModel(repo)
+    try:
+        from data.database import init_db
+        from data.client_repository import ClientRepository
+        from presentation.viewmodel import PreventaViewModel
+        from presentation.day_view import build_day_view, open_fuera_de_ruta_dialog
+        from presentation.history_view import build_history_view
+        from presentation.cc_view import build_cc_view
+        from presentation.updater import build_system_view, APP_VERSION
+        from presentation.helpers import get_active_input
 
-    def route_change(route):
+        page.title = f"App Preventa v{APP_VERSION}"
+        page.theme_mode = ft.ThemeMode.LIGHT
+        page.padding = 0
+        page.bgcolor = ft.Colors.GREY_50
+
+        try:
+            page.window.width = 410
+            page.window.height = 820
+        except Exception:
+            pass
+
+        init_db()
+        repo = ClientRepository()
+        viewmodel = PreventaViewModel(repo)
+
+        ruta_ctrl, refresh_ruta = build_day_view(page, viewmodel)
+        hist_ctrl, refresh_hist = build_history_view(page, viewmodel)
+        cc_ctrl, refresh_cc = build_cc_view(page, viewmodel)
+        sys_ctrl, refresh_sys = build_system_view(page, viewmodel)
+
+        tabs_controls = [ruta_ctrl, hist_ctrl, cc_ctrl, sys_ctrl]
+        tabs_refreshes = [refresh_ruta, refresh_hist, refresh_cc, refresh_sys]
+        tabs_titles = [
+            f"Ruta · {viewmodel.dia_actual}",
+            "Historial y Finanzas",
+            "Cuentas Corrientes",
+            f"Sistema · v{APP_VERSION}",
+        ]
+
+        state = {"tab_idx": 0}
+        title_txt = ft.Text(tabs_titles[0], weight=ft.FontWeight.BOLD)
+
+        body_container = ft.Container(
+            expand=True,
+            content=tabs_controls[0],
+        )
+
+        def sync_active_tab_title():
+            if state["tab_idx"] == 0:
+                title_txt.value = f"Ruta · {viewmodel.dia_actual}"
+            else:
+                title_txt.value = tabs_titles[state["tab_idx"]]
+
+        def on_vm_change():
+            sync_active_tab_title()
+            idx = state["tab_idx"]
+            if idx != 0:
+                tabs_refreshes[idx]()
+
+        viewmodel.suscribir(on_vm_change)
+
+        def on_nav_change(e):
+            try:
+                idx = int(e.control.selected_index)
+            except Exception:
+                idx = int(e.data or 0)
+
+            state["tab_idx"] = idx
+            body_container.content = tabs_controls[idx]
+            sync_active_tab_title()
+            tabs_refreshes[idx]()
+            page.update()
+
+        nav_bar = ft.NavigationBar(
+            selected_index=0,
+            bgcolor=ft.Colors.WHITE,
+            indicator_color=ft.Colors.BLUE_100,
+            on_change=on_nav_change,
+            destinations=[
+                ft.NavigationBarDestination(
+                    icon=ft.Icons.ROUTE,
+                    label="Ruta",
+                ),
+                ft.NavigationBarDestination(
+                    icon=ft.Icons.HISTORY,
+                    label="Historial",
+                ),
+                ft.NavigationBarDestination(
+                    icon=ft.Icons.ACCOUNT_BALANCE_WALLET,
+                    label="Cta. Cte.",
+                ),
+                ft.NavigationBarDestination(
+                    icon=ft.Icons.SETTINGS,
+                    label="Sistema",
+                ),
+            ],
+        )
+
+        appbar = ft.AppBar(
+            title=title_txt,
+            bgcolor=ft.Colors.BLUE_800,
+            color=ft.Colors.WHITE,
+            actions=[
+                ft.IconButton(
+                    ft.Icons.BOLT,
+                    tooltip="Pedido Fuera de Ruta",
+                    icon_color=ft.Colors.AMBER_300,
+                    on_click=lambda e: open_fuera_de_ruta_dialog(page, viewmodel),
+                ),
+                ft.IconButton(
+                    ft.Icons.REFRESH,
+                    tooltip="Actualizar vista",
+                    icon_color=ft.Colors.WHITE,
+                    on_click=lambda e: tabs_refreshes[state["tab_idx"]](),
+                ),
+            ],
+        )
+
+        def on_lifecycle(e):
+            try:
+                state_val = getattr(e.state, "value", str(e.state)).lower()
+                if state_val in ("resume", "show"):
+                    active = get_active_input(page)
+                    if active:
+                        try:
+                            active.focus()
+                            page.update()
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        page.on_app_lifecycle_state_change = on_lifecycle
+
         page.views.clear()
-        page.views.append(get_home_view(page, viewmodel))
-        
-        if page.route.startswith("/day/"):
-            dia = page.route.split("/")[-1]
-            page.views.append(get_day_view(page, dia, viewmodel))
-            
+        page.views.append(
+            ft.View(
+                route="/",
+                appbar=appbar,
+                navigation_bar=nav_bar,
+                padding=0,
+                bgcolor=ft.Colors.GREY_50,
+                controls=[body_container],
+            )
+        )
         page.update()
 
-    def view_pop(view):
-        page.views.pop()
-        top_view = page.views[-1]
-        page.go(top_view.route)
+    except Exception:
+        page.views.clear()
+        page.views.append(
+            ft.View(
+                controls=[ft.Text(f"CRITICAL STARTUP ERROR:\n{traceback.format_exc()}", color="red")],
+                route="/",
+                scroll=ft.ScrollMode.AUTO,
+            )
+        )
+        page.update()
 
-    page.on_route_change = route_change
-    page.on_view_pop = view_pop
-    
-    page.go(page.route)
 
 if __name__ == "__main__":
-    ft.app(target=main)
+    ft.run(main)

@@ -5,42 +5,98 @@ on:
     branches: [ "main" ]
   workflow_dispatch: # Permite correrlo manualmente
 
+permissions:
+  contents: write
+
 jobs:
   build:
-    name: Build APK
+    name: Build & Publish APK
     runs-on: ubuntu-latest
-    
+
     steps:
       - name: Descargar el código
         uses: actions/checkout@v4
-      
+
       - name: Instalar Java (JDK 17)
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
           java-version: '17'
-          
+
       - name: Instalar Flutter
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.24.0'
           channel: 'stable'
-          
+
       - name: Instalar Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          
-      - name: Instalar Flet
+
+      - name: Instalar dependencias Flet
         run: |
           python -m pip install --upgrade pip
-          pip install flet
-          
-      - name: Compilar la Aplicación (APK)
-        run: flet build apk
-        
-      - name: Subir el APK generado
+          pip install -r requirements.txt
+
+      - name: Preparar firma digital consistente (Keystore)
+        id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SECRET_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "keystore_path=$RUNNER_TEMP/release.jks" >> $GITHUB_OUTPUT
+            echo "store_pass=${SECRET_STORE_PASS:-preventista2026}" >> $GITHUB_OUTPUT
+            echo "key_pass=${SECRET_KEY_PASS:-preventista2026}" >> $GITHUB_OUTPUT
+            echo "key_alias=${SECRET_KEY_ALIAS:-upload}" >> $GITHUB_OUTPUT
+          else
+            echo "keystore_path=$GITHUB_WORKSPACE/.github/keystore/preventista.jks" >> $GITHUB_OUTPUT
+            echo "store_pass=preventista2026" >> $GITHUB_OUTPUT
+            echo "key_pass=preventista2026" >> $GITHUB_OUTPUT
+            echo "key_alias=upload" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Compilar la Aplicación (APK) con firma fija
+        run: |
+          flet build apk --yes \
+            --org com.brokicode \
+            --product "App Preventa" \
+            --build-version 2.0.0 \
+            --build-number ${{ github.run_number }} \
+            --android-signing-key-store "${{ steps.keystore.outputs.keystore_path }}" \
+            --android-signing-key-store-password "${{ steps.keystore.outputs.store_pass }}" \
+            --android-signing-key-password "${{ steps.keystore.outputs.key_pass }}" \
+            --android-signing-key-alias "${{ steps.keystore.outputs.key_alias }}"
+
+      - name: Normalizar nombre de APK para descarga directa
+        run: |
+          APK_FILE=$(find build/apk -name "*.apk" | head -n 1)
+          echo "APK encontrado: $APK_FILE"
+          if [ -z "$APK_FILE" ]; then
+            echo "No se encontró archivo APK generado"
+            exit 1
+          fi
+          if [ "$APK_FILE" != "build/apk/app-release.apk" ]; then
+            cp "$APK_FILE" build/apk/app-release.apk
+          fi
+
+      - name: Subir el APK como Artefacto
         uses: actions/upload-artifact@v4
         with:
           name: App_Preventista_Android
-          path: build/apk/**/*.apk
+          path: build/apk/app-release.apk
+
+      - name: Publicar GitHub Release (Actualización Directa OTA)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0.${{ github.run_number }}
+          name: "App Preventa v2.0 (Build #${{ github.run_number }})"
+          body: |
+            Compilación automática firmada con keystore fijo (actualizable encima sin perder datos).
+            Descargá e instalá `app-release.apk` directamente desde la app o desde este release.
+          make_latest: true
+          files: build/apk/app-release.apk

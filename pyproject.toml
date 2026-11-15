@@ -1,0 +1,12 @@
+[project]
+name = "preventista"
+version = "2.0.0"
+description = "App Preventa - Mano Derecha del Vendedor"
+requires-python = ">=3.10"
+
+[tool.flet]
+org = "com.brokicode"
+product = "App Preventa"
+
+[tool.flet.flutter.pubspec.dependency_overrides]
+jni = "^1.1.0"
