@@ -8,11 +8,13 @@ Uso:
 """
 import argparse
 import glob
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -21,7 +23,7 @@ import zipfile
 
 REPO_OWNER = "obsecuente"
 REPO_NAME = "preventista"
-DEFAULT_VERSION = "2.0.4"
+DEFAULT_VERSION = "2.0.5"
 KEYSTORE_REL = os.path.join(".github", "keystore", "preventista.jks")
 KEYSTORE_PASS = "preventista2026"
 KEY_ALIAS = "upload"
@@ -286,11 +288,119 @@ def prepare_patched_template(root_dir: str) -> str:
     return template_dir
 
 
+def ensure_clean_site_packages(root_dir: str):
+    """
+    Evita reutilizar site-packages con ACL restringidos de sesiones previas en Windows
+    y parchea Python 3.14 tempfile.mkdtemp() para heredar permisos estándar (0o777).
+    """
+    sp_dir = os.path.join(root_dir, "build", "site-packages")
+    if os.path.exists(sp_dir):
+        try:
+            shutil.rmtree(sp_dir)
+        except Exception:
+            tmp_dst = os.path.join(tempfile.gettempdir(), f"old_sp_{int(time.time())}")
+            os.rename(sp_dir, tmp_dst)
+            shutil.rmtree(tmp_dst, ignore_errors=True)
+        print("Limpiado build/site-packages previo para instalación fresca.")
+
+    for stamp_name in ("package", "template-1", "template-2"):
+        stamp_path = os.path.join(root_dir, "build", ".hash", stamp_name)
+        if os.path.exists(stamp_path):
+            try:
+                os.remove(stamp_path)
+            except Exception:
+                pass
+
+    for tf_py in glob.glob(
+        os.path.join(root_dir, "build", "flutter", "build", "build_python_*", "python", "Lib", "tempfile.py")
+    ):
+        try:
+            with open(tf_py, "r", encoding="utf-8") as f:
+                src = f.read()
+            if "_os.mkdir(file, 0o700)" in src:
+                src = src.replace("_os.mkdir(file, 0o700)", "_os.mkdir(file, 0o777)")
+                with open(tf_py, "w", encoding="utf-8") as f:
+                    f.write(src)
+                for pyc in glob.glob(os.path.join(os.path.dirname(tf_py), "__pycache__", "tempfile*.pyc")):
+                    try:
+                        os.remove(pyc)
+                    except Exception:
+                        pass
+                print("Parcheado tempfile.py (0o700 -> 0o777) en:", tf_py)
+        except Exception as ex:
+            print("Aviso al parchar tempfile.py:", ex)
+
+
+def verify_apk_integrity(apk_path: str):
+    """
+    Inspecciona el APK final generado (assets/sitepackages.zip y assets/app.zip) para
+    garantizar que todas las dependencias y módulos críticos estén empaquetados y legibles.
+    """
+    if not os.path.exists(apk_path):
+        raise FileNotFoundError(f"APK no encontrado para verificar: {apk_path}")
+
+    with zipfile.ZipFile(apk_path, "r") as zf:
+        apk_entries = set(zf.namelist())
+        required_top = (
+            "assets/app.zip",
+            "assets/sitepackages.zip",
+            "assets/stdlib.zip",
+            "lib/arm64-v8a/libpython3.14.so",
+            "lib/arm64-v8a/libdart_bridge.so",
+        )
+        missing_top = [m for m in required_top if m not in apk_entries]
+        if missing_top:
+            raise RuntimeError(f"APK inválido: faltan archivos base {missing_top}")
+
+        with zipfile.ZipFile(io.BytesIO(zf.read("assets/sitepackages.zip")), "r") as sz:
+            sp_entries = set(sz.namelist())
+            required_sp = (
+                "certifi/__init__.pyc",
+                "certifi/cacert.pem",
+                "flet/__init__.pyc",
+                "pypdf/__init__.pyc",
+                "httpx/__init__.pyc",
+                "anyio/__init__.pyc",
+            )
+            missing_sp = [m for m in required_sp if m not in sp_entries]
+            if missing_sp:
+                raise RuntimeError(
+                    f"APK inválido: faltan dependencias en assets/sitepackages.zip: {missing_sp} "
+                    f"(total archivos: {len(sp_entries)})"
+                )
+            if len(sp_entries) < 150:
+                raise RuntimeError(
+                    f"APK sospechoso: assets/sitepackages.zip solo contiene {len(sp_entries)} archivos."
+                )
+
+        with zipfile.ZipFile(io.BytesIO(zf.read("assets/app.zip")), "r") as az:
+            app_entries = set(az.namelist())
+            required_app = (
+                "main.pyc",
+                "domain/pdf_parser.pyc",
+                "data/database.pyc",
+                "data/client_repository.pyc",
+                "presentation/day_view.pyc",
+                "presentation/history_view.pyc",
+                "presentation/client_card.pyc",
+                "presentation/updater.pyc",
+            )
+            missing_app = [m for m in required_app if m not in app_entries]
+            if missing_app:
+                raise RuntimeError(f"APK inválido: faltan módulos en assets/app.zip: {missing_app}")
+
+    print(
+        f"Verificación de integridad APK OK: sitepackages.zip ({len(sp_entries)} archivos: "
+        f"certifi, flet, pypdf, httpx, anyio) y app.zip ({len(app_entries)} archivos) completos."
+    )
+
+
 def build_signed_apk(root_dir: str, version: str, build_number: int) -> str:
     keystore_path = os.path.abspath(os.path.join(root_dir, KEYSTORE_REL))
     if not os.path.exists(keystore_path):
         raise FileNotFoundError(f"No se encontró el keystore en {keystore_path}")
 
+    ensure_clean_site_packages(root_dir)
     patched_template_dir = prepare_patched_template(root_dir)
 
     env = os.environ.copy()
@@ -303,11 +413,13 @@ def build_signed_apk(root_dir: str, version: str, build_number: int) -> str:
         "build",
         "apk",
         "--yes",
-        "--clear-cache",
         "--no-rich-output",
         "--template",
         patched_template_dir,
         "--exclude",
+        ".git",
+        ".github",
+        ".gitignore",
         "preventa.db",
         "preventa.db.backup",
         "test_db.py",
@@ -331,11 +443,9 @@ def build_signed_apk(root_dir: str, version: str, build_number: int) -> str:
     ]
     print("Ejecutando:", " ".join(cmd))
     subprocess.run(cmd, cwd=root_dir, env=env, check=True)
-    pypdf_matches = glob.glob(os.path.join(root_dir, "build", "site-packages", "*", "pypdf"))
-    if not pypdf_matches:
-        raise RuntimeError("Error: pypdf no quedó empaquetado en build/site-packages.")
-    print("Dependencia pypdf empaquetada OK en:", pypdf_matches[0])
-    return find_and_normalize_apk(root_dir)
+    apk_path = find_and_normalize_apk(root_dir)
+    verify_apk_integrity(apk_path)
+    return apk_path
 
 
 def find_and_normalize_apk(root_dir: str) -> str:
@@ -415,6 +525,8 @@ def main():
         apk_path = find_and_normalize_apk(root_dir)
     else:
         apk_path = build_signed_apk(root_dir, args.version, args.build_number)
+
+    verify_apk_integrity(apk_path)
 
     parts = args.version.split(".")
     major_minor = ".".join(parts[:2]) if len(parts) >= 2 else args.version
