@@ -12,11 +12,14 @@ from data.database import (
 from data.client_repository import ClientRepository
 from domain.models import Cliente
 from domain.calculations import (
+    calcular_neto_sin_iva,
     calcular_ganancia_neta,
     calcular_efectividad_ruta,
     calcular_ticket_promedio,
     calcular_restante_objetivo,
 )
+from domain.pdf_parser import parse_pedido_text
+from presentation.helpers import format_ars, format_num_input, parse_monto
 
 
 class TestAppPreventistaV2(unittest.TestCase):
@@ -50,8 +53,8 @@ class TestAppPreventistaV2(unittest.TestCase):
         tables = {r[0] for r in conn_after.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         conn_after.close()
 
-        self.assertEqual(count_before, count_after)
-        self.assertGreaterEqual(count_after, 54)
+        self.assertGreaterEqual(count_after, count_before)
+        self.assertEqual(count_after, 102)
         for expected_col in ("telefono", "notas", "motivo_no_compra", "monto_contado_hoy", "monto_fiado_hoy", "es_fuera_de_ruta", "dia_origen", "cliente_maestro_id"):
             self.assertIn(expected_col, cols)
         self.assertIn("ventas_diarias", tables)
@@ -210,6 +213,241 @@ class TestAppPreventistaV2(unittest.TestCase):
         self.assertAlmostEqual(calcular_efectividad_ruta(10, 20), 50.0)
         self.assertAlmostEqual(calcular_ticket_promedio(150000.0, 3), 50000.0)
         self.assertAlmostEqual(calcular_restante_objetivo(1200000.0, 1800000.0), 600000.0)
+
+    def test_05_calculos_iva_semanas_y_eliminar_venta_diaria(self):
+        # 1. Cálculo exacto (Bruto / 1.21) * 0.05
+        bruto = 1210000.0
+        sin_iva = calcular_neto_sin_iva(bruto)
+        neto = calcular_ganancia_neta(bruto, 5.0)
+        self.assertAlmostEqual(sin_iva, 1000000.0)
+        self.assertAlmostEqual(neto, 50000.0)
+
+        # 2. Carga manual, edición y eliminación de semanas
+        id_s1 = self.repo.guardar_cierre_semanal("Semana 1 Noviembre", 5000000.0, 5.0, fecha_override="2026-11-07")
+        id_s2 = self.repo.guardar_cierre_semanal("Semana 2 Noviembre", 6000000.0, 5.0, fecha_override="2026-11-14")
+        semanas = self.repo.get_cierres_semanales()
+        self.assertEqual(len(semanas), 2)
+        self.assertAlmostEqual(self.repo.get_ventas_historicas_mes(), 11000000.0)
+
+        # Editar Semana 1
+        self.repo.guardar_cierre_semanal("Semana 1 Noviembre (Aj.)", 5500000.0, 5.0, cierre_id=id_s1, fecha_override="2026-11-07")
+        self.assertAlmostEqual(self.repo.get_ventas_historicas_mes(), 11500000.0)
+
+        self.repo.eliminar_cierre_semanal(id_s2)
+        self.assertAlmostEqual(self.repo.get_ventas_historicas_mes(), 5500000.0)
+
+        # 3. Eliminar venta diaria anómala (para desbuguear Mejor Jornada)
+        lunes_c = self.repo.get_clientes_por_dia("LUNES")[0]
+        self.repo.registrar_visita_venta(lunes_c.id, 9999999.0, "CUENTA_CORRIENTE", 0.0, 5.0, fecha_override="2026-11-18")
+        detalle = self.repo.get_detalle_ventas_dia("2026-11-18", "LUNES")
+        self.assertEqual(len(detalle), 1)
+
+        self.repo.eliminar_venta_diaria(detalle[0].id)
+        self.assertEqual(len(self.repo.get_detalle_ventas_dia("2026-11-18", "LUNES")), 0)
+        c_post = self.repo.get_cliente_by_id(lunes_c.id)
+        self.assertEqual(c_post.estado_visita, "PENDIENTE")
+        self.assertEqual(c_post.importe_venta, 0.0)
+        self.assertEqual(c_post.saldo_deudor, 0.0)
+
+    def test_06_sync_nuevos_clientes_sin_tocar_existentes(self):
+        prod_db = os.path.join(os.path.dirname(os.path.abspath(__file__)), "preventa.db")
+        if not os.path.exists(prod_db):
+            self.skipTest("No existe preventa.db local para prueba de sincronización")
+
+        migrated_db = os.path.join(self.tmpdir, "sync_real.db")
+        shutil.copy2(prod_db, migrated_db)
+
+        # Simular ventas y deuda previa en un cliente existente
+        conn = sqlite3.connect(migrated_db)
+        conn.execute(
+            "UPDATE clientes SET estado_visita='COMPRO', importe_venta=12345.67, saldo_deudor=8888.88 WHERE dia_semana='LUNES' AND nombre_comercio='Escuela 229 turno mañana'"
+        )
+        conn.commit()
+        conn.close()
+
+        init_db(migrated_db)
+        repo_sync = ClientRepository(db_path=migrated_db)
+
+        lunes = repo_sync.get_clientes_por_dia("LUNES")
+        martes = repo_sync.get_clientes_por_dia("MARTES")
+        miercoles = repo_sync.get_clientes_por_dia("MIERCOLES")
+        jueves = repo_sync.get_clientes_por_dia("JUEVES")
+        viernes = repo_sync.get_clientes_por_dia("VIERNES")
+
+        self.assertEqual(len(lunes), 21)
+        self.assertEqual(len(martes), 30)
+        self.assertEqual(len(miercoles), 27)
+        self.assertEqual(len(jueves), 21)
+        self.assertEqual(len(viernes), 3)
+
+        # Verificar que el cliente existente no fue modificado ni reseteado
+        escuela = [c for c in lunes if c.nombre_comercio == "Escuela 229 turno mañana"][0]
+        self.assertAlmostEqual(escuela.importe_venta, 12345.67)
+        self.assertAlmostEqual(escuela.saldo_deudor, 8888.88)
+        self.assertEqual(escuela.estado_visita, "COMPRO")
+
+    def test_07_centavos_exactos_y_pdf_parser(self):
+        # 1. Formato exacto con centavos
+        self.assertEqual(format_ars(59099.64), "$59,099.64")
+        self.assertEqual(format_num_input(59099.64), "59099.64")
+        self.assertEqual(format_num_input(59100.00), "59100")
+        self.assertAlmostEqual(parse_monto("$59,099.64"), 59099.64)
+        self.assertAlmostEqual(parse_monto("59099,64"), 59099.64)
+        self.assertAlmostEqual(parse_monto("59.099,64"), 59099.64)
+
+        # 2. Parser con estructura exacta del PDF CAMBE / Sistemas Ceibo
+        pdf_ocr_sample = """Dist.-Centenario
+Pedido: 2371
+Generado el 23/11/26
+Código de Cliente: 46257692
+CUIT: MON 46257692
+Nombre: MERCADO NMA Lista precios: 0
+Comercio: OJEDA AGUSTINA JAEL Tipo: C
+Provincia: NEUQUEN - CENTENARIO
+Dirección: ANIBAL TROILO 590 Total Pedido: $59,099.64
+"""
+        parsed = parse_pedido_text(pdf_ocr_sample)
+        self.assertEqual(parsed["numero_pedido"], "2371")
+        self.assertEqual(parsed["codigo_cliente"], "46257692")
+        self.assertEqual(parsed["nombre_comercio"], "MERCADO NMA")
+        self.assertEqual(parsed["nombre_cliente"], "OJEDA AGUSTINA JAEL")
+        self.assertEqual(parsed["direccion"], "ANIBAL TROILO 590")
+        self.assertEqual(parsed["tipo_comprobante"], "C")
+        self.assertAlmostEqual(parsed["total_pedido"], 59099.64)
+
+        # 3. Como MERCADO NMA aún no existe, detectarlo como nuevo, crearlo en JUEVES y verificar detector de duplicado
+        match_before = self.repo.buscar_cliente_desde_pdf(parsed, dia_preferido="JUEVES")
+        self.assertIsNone(match_before)
+
+        from presentation.viewmodel import PreventaViewModel
+        vm = PreventaViewModel(self.repo)
+        created = vm.cargar_pedido_desde_pdf(
+            dia_destino="JUEVES",
+            nombre_comercio=parsed["nombre_comercio"],
+            nombre_cliente=parsed["nombre_cliente"],
+            codigo_cliente=parsed["codigo_cliente"],
+            direccion=parsed["direccion"],
+            importe_total=parsed["total_pedido"],
+            modalidad_pago="CUENTA_CORRIENTE",
+            cliente_existente=None,
+            numero_pedido=parsed["numero_pedido"],
+        )
+        self.assertIsNotNone(created)
+        self.assertEqual(created.dia_semana, "JUEVES")
+        self.assertAlmostEqual(created.importe_venta, 59099.64)
+        self.assertAlmostEqual(created.saldo_deudor, 59099.64)
+
+        dup = vm.buscar_pedido_duplicado("2371")
+        self.assertIsNotNone(dup)
+        self.assertEqual(dup["nombre_comercio"], "MERCADO NMA")
+
+        match_after = self.repo.buscar_cliente_desde_pdf(parsed, dia_preferido="JUEVES")
+        self.assertIsNotNone(match_after)
+        self.assertEqual(match_after.id, created.id)
+
+    def test_08_fix_numero_pedido_ci_y_homonimos_pdf(self):
+        # 1. Nota al pie con "facturación" sin número de pedido NO debe extraer "ci"
+        pdf_sin_num = """Dist.-Centenario
+Importante: Los precios de los items pueden sufir modificaciones al momento de facturación
+Generado el 24/11/26
+Código de Cliente: 6714247
+Nombre: Supermercado Feva Lista precios: 0
+Comercio: Maria Elena Varela Tipo: C
+Dirección: MARIANO MORENO 102 Total Pedido: $170,415.84
+"""
+        p1 = parse_pedido_text(pdf_sin_num)
+        self.assertEqual(p1["numero_pedido"], "")
+        self.assertAlmostEqual(p1["total_pedido"], 170415.84)
+
+        # 2. Si además trae Pedido numérico, extraerlo correctamente
+        pdf_con_num = "Pedido N° 4812\n" + pdf_sin_num
+        p2 = parse_pedido_text(pdf_con_num)
+        self.assertEqual(p2["numero_pedido"], "4812")
+
+        # 3. Limpieza de registros viejos con numero_pedido = 'ci'
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO ventas_diarias (fecha, dia_semana, cliente_id, nombre_comercio, estado_visita, importe_total, numero_pedido) "
+            "VALUES ('2026-11-24', 'MARTES', 1, 'EST. SERVICIO CARGO', 'COMPRO', 319494.54, 'ci')"
+        )
+        conn.commit()
+        conn.close()
+        init_db(self.db_path)
+        self.assertIsNone(self.repo.buscar_pedido_duplicado("ci"))
+
+        # 4. Desempate de homónimos (Kiosco Laberinto Debora vs Marcos) y guardado permanente de codigo_cliente
+        pdf_marcos = {
+            "codigo_cliente": "99887766",
+            "nombre_comercio": "Kiosco Laberinto",
+            "nombre_cliente": "Velazquez Marcos",
+            "nombre_raw": "Kiosco Laberinto",
+            "comercio_raw": "Velazquez Marcos",
+        }
+        m_marcos = self.repo.buscar_cliente_desde_pdf(pdf_marcos, dia_preferido="MARTES")
+        self.assertIsNotNone(m_marcos)
+        self.assertEqual(m_marcos.nombre_cliente, "Velazquez Marcos")
+
+        self.repo.completar_metadata_si_vacia(m_marcos.id, codigo="99887766", ubicacion="Calle Falsa 123")
+        m_marcos_post = self.repo.get_cliente_by_id(m_marcos.id)
+        self.assertEqual(m_marcos_post.codigo_cliente, "99887766")
+
+    def test_09_fuera_de_ruta_limpieza_diaria_reset_y_facturado_real(self):
+        import datetime
+
+        # 1. Tarjeta Fuera de Ruta de un día anterior se limpia automáticamente conservando ventas_diarias y deuda
+        jueves_c = self.repo.get_clientes_por_dia("JUEVES")[0]
+        fr = self.repo.registrar_pedido_fuera_de_ruta(
+            cliente_origen_id=jueves_c.id,
+            dia_destino="LUNES",
+            importe_total=75000.0,
+            modalidad_pago="CUENTA_CORRIENTE",
+            fecha_override="2026-11-16",
+        )
+        self.assertEqual(fr.es_fuera_de_ruta, 1)
+
+        # Simular que fue cargada ayer (2026-11-23)
+        ayer = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE clientes SET ultima_modificacion = ? WHERE id = ?", (ayer + "T14:00:00", fr.id))
+        conn.commit()
+        conn.close()
+
+        removed = self.repo.limpiar_fuera_de_ruta_vencidos()
+        self.assertEqual(removed, 1)
+        lunes_post = self.repo.get_clientes_por_dia("LUNES")
+        self.assertFalse(any(c.id == fr.id for c in lunes_post))
+        jueves_post = self.repo.get_cliente_by_id(jueves_c.id)
+        self.assertAlmostEqual(jueves_post.saldo_deudor, 75000.0)
+
+        # 2. Volver a Pendiente (resetear_visita_cliente) revierte fiado de hoy y venta del día
+        martes_c = self.repo.get_clientes_por_dia("MARTES")[0]
+        hoy_str = datetime.date.today().isoformat()
+        self.repo.registrar_visita_venta(martes_c.id, 40000.0, "CUENTA_CORRIENTE", 0.0, 5.0)
+        self.assertAlmostEqual(self.repo.get_cliente_by_id(martes_c.id).saldo_deudor, 40000.0)
+
+        reset_c = self.repo.resetear_visita_cliente(martes_c.id)
+        self.assertEqual(reset_c.estado_visita, "PENDIENTE")
+        self.assertAlmostEqual(reset_c.importe_venta, 0.0)
+        self.assertAlmostEqual(reset_c.saldo_deudor, 0.0)
+        self.assertEqual(len(self.repo.get_detalle_ventas_dia(hoy_str, "MARTES")), 0)
+
+        # 3. Facturado Real (WhatsApp) y comparación vs Preventa + Reiniciar Día
+        self.repo.registrar_visita_venta(martes_c.id, 3220000.0, "CONTADO", 0.0, 5.0, fecha_override=hoy_str)
+        self.repo.guardar_facturado_real_dia(hoy_str, "MARTES", 2990000.0)
+
+        res_list = self.repo.get_resumen_por_dias(porcentaje_comision=5.0)
+        hoy_res = [r for r in res_list if r.fecha == hoy_str][0]
+        self.assertAlmostEqual(hoy_res.total_bruto, 3220000.0)
+        self.assertAlmostEqual(hoy_res.facturado_real, 2990000.0)
+        self.assertAlmostEqual(hoy_res.total_neto, calcular_ganancia_neta(2990000.0, 5.0))
+
+        sem = self.repo.get_resumen_semana_en_curso(porcentaje_comision=5.0)
+        self.assertAlmostEqual(sem["efectivo_bruto"], 2990000.0)
+
+        # Reiniciar Día limpia las tarjetas pero deja historial intacto
+        self.repo.reiniciar_dia_ruta("MARTES")
+        self.assertEqual(self.repo.get_cliente_by_id(martes_c.id).estado_visita, "PENDIENTE")
+        self.assertEqual(len(self.repo.get_detalle_ventas_dia(hoy_str, "MARTES")), 1)
 
 
 if __name__ == "__main__":

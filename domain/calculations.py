@@ -3,11 +3,17 @@ OBJETIVO_DIARIO = 1800000.0
 OBJETIVO_SEMANAL = 6000000.0
 OBJETIVO_MENSUAL = 24000000.0
 
-def calcular_ganancia_neta(importe_venta: float, porcentaje: float = 5.0) -> float:
-    if importe_venta <= 0:
+def calcular_neto_sin_iva(importe_venta: float) -> float:
+    """Descuenta el IVA del precio final dividiendo por 1.21."""
+    if not importe_venta or importe_venta <= 0:
         return 0.0
-    # Descontamos el 21% de IVA (dividiendo por 1.21) y aplicamos el porcentaje de comisión
-    monto_sin_iva = importe_venta / 1.21
+    return importe_venta / 1.21
+
+def calcular_ganancia_neta(importe_venta: float, porcentaje: float = 5.0) -> float:
+    if not importe_venta or importe_venta <= 0:
+        return 0.0
+    # Dividimos por 1.21 (neto sin IVA) y multiplicamos por el porcentaje (ej: 0.05)
+    monto_sin_iva = calcular_neto_sin_iva(importe_venta)
     return monto_sin_iva * (porcentaje / 100.0)
 
 def calcular_progreso_barra(ventas_acumuladas: float, objetivo: float) -> float:

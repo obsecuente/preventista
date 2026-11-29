@@ -3,7 +3,10 @@ from typing import Callable, Optional
 from domain.models import Cliente
 from presentation.helpers import (
     set_active_input,
+    get_active_input,
     format_ars,
+    format_num_input,
+    parse_monto,
     open_whatsapp,
     open_maps,
     show_snack,
@@ -29,6 +32,7 @@ class ClientCard(ft.Container):
         on_cobrar_cc: Optional[Callable[[Cliente], None]] = None,
         on_edit: Optional[Callable[[Cliente], None]] = None,
         on_delete: Optional[Callable[[Cliente], None]] = None,
+        on_reset_visita: Optional[Callable[[Cliente], None]] = None,
         enable_drag: bool = True,
     ):
         self.cliente = cliente
@@ -38,6 +42,7 @@ class ClientCard(ft.Container):
         self.on_cobrar_cc = on_cobrar_cc
         self.on_edit = on_edit
         self.on_delete = on_delete
+        self.on_reset_visita = on_reset_visita
         self.enable_drag = enable_drag
 
         self._build_ui()
@@ -99,7 +104,7 @@ class ClientCard(ft.Container):
         if int(c.es_fuera_de_ruta or 0) == 1:
             origen = c.dia_origen or "Otro día"
             badges.append(
-                self._build_badge(f"⚡ Fuera de Ruta ({origen})", ft.Colors.INDIGO_100, ft.Colors.INDIGO_900)
+                self._build_badge(f"Fuera de Ruta ({origen})", ft.Colors.INDIGO_100, ft.Colors.INDIGO_900)
             )
         if c.estado_visita == "COMPRO":
             msg_venta = f"Compró {format_ars(c.importe_venta)}"
@@ -127,7 +132,7 @@ class ClientCard(ft.Container):
 
         self.tf_importe = ft.TextField(
             label="Importe Venta ($)",
-            value=str(int(c.importe_venta)) if c.importe_venta and c.importe_venta > 0 else "",
+            value=format_num_input(c.importe_venta),
             keyboard_type=ft.KeyboardType.NUMBER,
             prefix="$ ",
             expand=True,
@@ -137,7 +142,7 @@ class ClientCard(ft.Container):
 
         self.tf_entregado = ft.TextField(
             label="¿Cuánto entregó hoy? ($)",
-            value=str(int(c.monto_contado_hoy)) if (c.monto_contado_hoy or 0.0) > 0 and modalidad_inicial == "PARCIAL" else "",
+            value=format_num_input(c.monto_contado_hoy) if modalidad_inicial == "PARCIAL" else "",
             keyboard_type=ft.KeyboardType.NUMBER,
             prefix="$ ",
             dense=True,
@@ -158,9 +163,9 @@ class ClientCard(ft.Container):
             self.txt_fiado_preview.visible = es_parcial
             if es_parcial:
                 try:
-                    tot = float((self.tf_importe.value or "0").replace(",", "."))
-                    ent = float((self.tf_entregado.value or "0").replace(",", "."))
-                    resta = max(0.0, tot - ent)
+                    tot = parse_monto(self.tf_importe.value or "0", allow_zero=True)
+                    ent = parse_monto(self.tf_entregado.value or "0", allow_zero=True)
+                    resta = round(max(0.0, tot - ent), 2)
                     self.txt_fiado_preview.value = f"Queda fiado en Cta. Cte.: {format_ars(resta)}"
                 except ValueError:
                     self.txt_fiado_preview.value = "Ingresá montos válidos para calcular el saldo."
@@ -225,15 +230,12 @@ class ClientCard(ft.Container):
         )
 
         def save_compro(e):
-            raw = (self.tf_importe.value or "").replace(",", ".").strip()
-            if not raw:
+            if not (self.tf_importe.value or "").strip():
                 self.tf_importe.error = "Ingresá un importe"
                 self.safe_update()
                 return
             try:
-                importe = float(raw)
-                if importe <= 0:
-                    raise ValueError()
+                importe = parse_monto(self.tf_importe.value)
             except ValueError:
                 self.tf_importe.error = "Monto inválido"
                 self.safe_update()
@@ -243,9 +245,8 @@ class ClientCard(ft.Container):
             modalidad = self.rg_modalidad.value or "CONTADO"
             entregado = 0.0
             if modalidad == "PARCIAL":
-                raw_ent = (self.tf_entregado.value or "0").replace(",", ".").strip()
                 try:
-                    entregado = float(raw_ent or 0.0)
+                    entregado = parse_monto(self.tf_entregado.value or "0", allow_zero=True)
                     if entregado < 0 or entregado >= importe:
                         self.tf_entregado.error = "Debe ser menor al total (sino elegí Contado)"
                         self.safe_update()
@@ -256,6 +257,7 @@ class ClientCard(ft.Container):
                     return
                 self.tf_entregado.error = None
 
+            set_active_input(self.page, None)
             self.on_save_sale(self.cliente, importe, modalidad, entregado)
 
         def open_motivo_no_compra(e):
@@ -264,6 +266,7 @@ class ClientCard(ft.Container):
                 return
 
             def elegir(motivo: str):
+                set_active_input(self.page, None)
                 self.page.pop_dialog()
                 self.page.update()
                 self.on_no_compra(self.cliente, motivo)
@@ -302,6 +305,16 @@ class ClientCard(ft.Container):
             icon_color=ft.Colors.RED_600,
             on_click=open_motivo_no_compra,
         )
+        self.btn_volver_pendiente = ft.TextButton(
+            "Volver a Pendiente",
+            icon=ft.Icons.UNDO,
+            icon_color=ft.Colors.BLUE_GREY_700,
+            visible=(c.estado_visita != "PENDIENTE" and self.on_reset_visita is not None),
+            on_click=lambda e: (
+                set_active_input(self.page, None),
+                self.on_reset_visita(self.cliente),
+            ) if self.on_reset_visita else None,
+        )
 
         # Agregado Extra
         self.tf_extra = ft.TextField(
@@ -315,21 +328,19 @@ class ClientCard(ft.Container):
         self.sw_extra_cc = ft.Switch(label="A Cta. Cte.", value=False)
 
         def save_extra(e):
-            raw = (self.tf_extra.value or "").replace(",", ".").strip()
-            if not raw:
+            if not (self.tf_extra.value or "").strip():
                 self.tf_extra.error = "Ingresá monto"
                 self.safe_update()
                 return
             try:
-                monto = float(raw)
-                if monto <= 0:
-                    raise ValueError()
+                monto = parse_monto(self.tf_extra.value)
             except ValueError:
                 self.tf_extra.error = "Inválido"
                 self.safe_update()
                 return
 
             self.tf_extra.error = None
+            set_active_input(self.page, None)
             self.on_add_extra(self.cliente, monto, bool(self.sw_extra_cc.value))
 
         self.row_extra = ft.Container(
@@ -389,6 +400,7 @@ class ClientCard(ft.Container):
                 self.tf_entregado,
                 self.txt_fiado_preview,
                 ft.Row([self.btn_compro, self.btn_no_compro], spacing=8),
+                self.btn_volver_pendiente,
                 self.row_extra,
             ],
             spacing=8,
@@ -409,6 +421,14 @@ class ClientCard(ft.Container):
                 ft.Icons.KEYBOARD_ARROW_UP if self.details_container.visible else ft.Icons.KEYBOARD_ARROW_DOWN
             )
             self.safe_update()
+            # No abrir el teclado al expandir la tarjeta; solo limpiar focos si no estaba escribiendo un importe de esta tarjeta
+            active = get_active_input(self.page)
+            if not self.details_container.visible:
+                if active in (self.tf_importe, self.tf_extra, self.tf_entregado):
+                    set_active_input(self.page, None)
+            else:
+                if active not in (self.tf_importe, self.tf_extra, self.tf_entregado):
+                    set_active_input(self.page, None)
 
         leading_icon = ft.Icons.STORE
         leading_color = ft.Colors.BLUE_GREY_500

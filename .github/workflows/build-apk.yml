@@ -65,7 +65,7 @@ jobs:
           flet build apk --yes \
             --org com.brokicode \
             --product "App Preventa" \
-            --build-version 2.0.0 \
+            --build-version 2.0.3 \
             --build-number ${{ github.run_number }} \
             --android-signing-key-store "${{ steps.keystore.outputs.keystore_path }}" \
             --android-signing-key-store-password "${{ steps.keystore.outputs.store_pass }}" \

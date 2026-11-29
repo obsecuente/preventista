@@ -3,6 +3,8 @@ import flet as ft
 from domain.models import Cliente
 from presentation.helpers import (
     format_ars,
+    format_num_input,
+    parse_monto,
     open_whatsapp,
     set_active_input,
     show_snack,
@@ -13,7 +15,7 @@ def open_cobro_dialog(page: ft.Page, viewmodel, cliente: Cliente, on_done=None):
     saldo_actual = float(cliente.saldo_deudor or 0.0)
     tf_monto = ft.TextField(
         label="Monto Entregado ($)",
-        value=str(int(saldo_actual)) if saldo_actual > 0 else "",
+        value=format_num_input(saldo_actual),
         keyboard_type=ft.KeyboardType.NUMBER,
         prefix="$ ",
         autofocus=True,
@@ -26,16 +28,13 @@ def open_cobro_dialog(page: ft.Page, viewmodel, cliente: Cliente, on_done=None):
     )
 
     def pagar_todo(e):
-        tf_monto.value = str(int(saldo_actual))
+        tf_monto.value = format_num_input(saldo_actual, zero_as_empty=False)
         tf_monto.error = None
         page.update()
 
     def confirmar(e):
-        raw = (tf_monto.value or "").replace(",", ".").strip()
         try:
-            monto = float(raw)
-            if monto <= 0:
-                raise ValueError()
+            monto = parse_monto(tf_monto.value or "")
         except ValueError:
             tf_monto.error = "Ingresá un monto válido mayor a 0"
             page.update()
@@ -84,7 +83,7 @@ def open_ajuste_saldo_dialog(page: ft.Page, viewmodel, cliente: Cliente, on_done
     saldo_actual = float(cliente.saldo_deudor or 0.0)
     tf_saldo = ft.TextField(
         label="Nuevo Saldo Total ($)",
-        value=str(int(saldo_actual)) if saldo_actual > 0 else "0",
+        value=format_num_input(saldo_actual, zero_as_empty=False),
         keyboard_type=ft.KeyboardType.NUMBER,
         prefix="$ ",
         autofocus=True,
@@ -97,11 +96,8 @@ def open_ajuste_saldo_dialog(page: ft.Page, viewmodel, cliente: Cliente, on_done
     )
 
     def guardar(e):
-        raw = (tf_saldo.value or "").replace(",", ".").strip()
         try:
-            nuevo = float(raw)
-            if nuevo < 0:
-                raise ValueError()
+            nuevo = parse_monto(tf_saldo.value or "0", allow_zero=True)
         except ValueError:
             tf_saldo.error = "Monto inválido"
             page.update()

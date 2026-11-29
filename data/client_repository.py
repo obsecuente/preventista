@@ -1,8 +1,8 @@
 from typing import List, Optional
 import datetime
-from domain.models import Cliente, VentaDiaria, MovimientoCC, ResumenDia
-from domain.calculations import calcular_ganancia_neta
-from data.database import get_connection, create_auto_backup
+from domain.models import Cliente, VentaDiaria, MovimientoCC, ResumenDia, CierreSemanal
+from domain.calculations import calcular_ganancia_neta, calcular_neto_sin_iva
+from data.database import get_connection, create_auto_backup, _norm_text
 
 
 class ClientRepository:
@@ -59,6 +59,7 @@ class ClientRepository:
         return self._row_to_cliente(row) if row else None
 
     def get_clientes_por_dia(self, dia_semana: str) -> List[Cliente]:
+        self.limpiar_fuera_de_ruta_vencidos()
         conn = self._conn()
         cursor = conn.cursor()
         cursor.execute(
@@ -68,6 +69,60 @@ class ClientRepository:
         rows = cursor.fetchall()
         conn.close()
         return [self._row_to_cliente(row) for row in rows]
+
+    def limpiar_fuera_de_ruta_vencidos(self, fecha_hoy: Optional[str] = None) -> int:
+        """
+        Elimina automáticamente del día las tarjetas temporales 'Fuera de Ruta'
+        cuyo día ya terminó (fecha < hoy), preservando su venta en ventas_diarias
+        y su deuda en el cliente maestro.
+        """
+        today = self._today_str(fecha_hoy)
+        conn = self._conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM clientes WHERE COALESCE(es_fuera_de_ruta, 0) = 1"
+        )
+        rows = cursor.fetchall()
+        if not rows:
+            conn.close()
+            return 0
+
+        now_str = self._now_str()
+        removed = 0
+        for row in rows:
+            fecha_mod = (row["ultima_modificacion"] or "")[:10]
+            if not fecha_mod or fecha_mod < today:
+                if row["estado_visita"] == "COMPRO" and float(row["importe_venta"] or 0.0) > 0:
+                    fecha_hist = fecha_mod if len(fecha_mod) == 10 else today
+                    cursor.execute(
+                        "SELECT id FROM ventas_diarias WHERE cliente_id = ? AND dia_semana = ?",
+                        (row["id"], row["dia_semana"])
+                    )
+                    if not cursor.fetchone():
+                        imp = float(row["importe_venta"] or 0.0)
+                        cont = float(row["monto_contado_hoy"] or imp)
+                        fiad = float(row["monto_fiado_hoy"] or 0.0)
+                        self._upsert_venta_diaria(
+                            cursor,
+                            fecha=fecha_hist,
+                            row_cliente=row,
+                            estado_visita="COMPRO",
+                            motivo_no_compra="",
+                            importe_total=imp,
+                            monto_contado=cont,
+                            monto_fiado=fiad,
+                            comision_neta=calcular_ganancia_neta(imp, 5.0),
+                            now_str=now_str,
+                        )
+                cursor.execute("DELETE FROM clientes WHERE id = ?", (row["id"],))
+                removed += 1
+
+        if removed > 0:
+            conn.commit()
+        conn.close()
+        if removed > 0:
+            self._backup_if_prod()
+        return removed
 
     def get_all_clientes(self) -> List[Cliente]:
         conn = self._conn()
@@ -151,6 +206,111 @@ class ClientRepository:
         self._backup_if_prod()
         return last_id
 
+    def buscar_cliente_desde_pdf(
+        self,
+        datos_pdf: dict,
+        dia_preferido: Optional[str] = None,
+    ) -> Optional[Cliente]:
+        """Busca un cliente existente por código, nombre de comercio o titular leído de un PDF."""
+        maestros = self.get_clientes_maestros()
+        if dia_preferido:
+            maestros.sort(key=lambda c: 0 if c.dia_semana == dia_preferido else 1)
+
+        codigo_pdf = (datos_pdf.get("codigo_cliente") or "").strip()
+        if len(codigo_pdf) >= 4:
+            for c in maestros:
+                if (c.codigo_cliente or "").strip() == codigo_pdf:
+                    return c
+
+        candidatos_comercio = {
+            _norm_text(datos_pdf.get("nombre_comercio") or ""),
+            _norm_text(datos_pdf.get("nombre_raw") or ""),
+            _norm_text(datos_pdf.get("comercio_raw") or ""),
+        } - {""}
+        candidatos_titular = {
+            _norm_text(datos_pdf.get("nombre_cliente") or ""),
+            _norm_text(datos_pdf.get("comercio_raw") or ""),
+            _norm_text(datos_pdf.get("nombre_raw") or ""),
+        } - {""}
+
+        # 2. Coincidencia exacta donde AMBOS comercio y titular coinciden (desempata homónimos)
+        for c in maestros:
+            nc = _norm_text(c.nombre_comercio or "")
+            nn = _norm_text(c.nombre_cliente or "")
+            if nc and nn and nc in candidatos_comercio and nn in candidatos_titular:
+                return c
+
+        # 3. Coincidencia exacta de comercio + titular con palabras coincidentes
+        for c in maestros:
+            nc = _norm_text(c.nombre_comercio or "")
+            nn = _norm_text(c.nombre_cliente or "")
+            if nc and nc in candidatos_comercio and nn:
+                nn_words = [w for w in nn.split() if len(w) >= 3]
+                if nn_words and any(all(w in cand for w in nn_words[:2]) for cand in candidatos_titular):
+                    return c
+
+        # 4. Coincidencia exacta por comercio o por titular completo (2+ palabras)
+        for c in maestros:
+            nc = _norm_text(c.nombre_comercio or "")
+            if nc and nc in candidatos_comercio:
+                return c
+        for c in maestros:
+            nn = _norm_text(c.nombre_cliente or "")
+            if nn and len(nn.split()) >= 2 and nn in candidatos_titular:
+                return c
+
+        # 5. Coincidencia parcial segura (contención)
+        for c in maestros:
+            nc = _norm_text(c.nombre_comercio or "")
+            nn = _norm_text(c.nombre_cliente or "")
+            if nc and len(nc) >= 5:
+                for cand in candidatos_comercio:
+                    if len(cand) >= 5 and (nc in cand or cand in nc):
+                        return c
+            if nn and len(nn.split()) >= 2:
+                for cand in candidatos_titular:
+                    cand_words = cand.split()
+                    nn_words = nn.split()
+                    if len(cand_words) >= 2 and (
+                        nn in cand or cand in nn or set(nn_words[:2]).issubset(set(cand_words))
+                    ):
+                        return c
+
+        return None
+
+    def completar_metadata_si_vacia(self, cliente_id: int, codigo: str = "", ubicacion: str = ""):
+        """
+        Guarda siempre el código real del PDF (>= 4 caracteres) para garantizar
+        coincidencias exactas futuras, y completa la dirección si está vacía.
+        """
+        conn = self._conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT codigo_cliente, ubicacion FROM clientes WHERE id = ?", (cliente_id,))
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            return
+        cur_cod = (row["codigo_cliente"] or "").strip()
+        cur_ubi = (row["ubicacion"] or "").strip()
+        cod_clean = (codigo or "").strip()
+        ubi_clean = (ubicacion or "").strip()
+
+        if len(cod_clean) >= 4:
+            new_cod = cod_clean
+        elif not cur_cod and cod_clean:
+            new_cod = cod_clean
+        else:
+            new_cod = row["codigo_cliente"]
+
+        new_ubi = ubi_clean if not cur_ubi and ubi_clean else row["ubicacion"]
+        if new_cod != row["codigo_cliente"] or new_ubi != row["ubicacion"]:
+            cursor.execute(
+                "UPDATE clientes SET codigo_cliente = ?, ubicacion = ?, ultima_modificacion = ? WHERE id = ?",
+                (new_cod, new_ubi, self._now_str(), cliente_id)
+            )
+            conn.commit()
+        conn.close()
+
     def reordenar_cliente(self, id_cliente: int, nueva_posicion: float):
         conn = self._conn()
         cursor = conn.cursor()
@@ -211,21 +371,28 @@ class ClientRepository:
         monto_contado: float,
         monto_fiado: float,
         comision_neta: float,
-        now_str: str
+        now_str: str,
+        numero_pedido: str = ""
     ):
         cursor.execute('''
-            SELECT id FROM ventas_diarias
+            SELECT id, numero_pedido FROM ventas_diarias
             WHERE fecha = ? AND dia_semana = ? AND cliente_id = ?
         ''', (fecha, row_cliente["dia_semana"], row_cliente["id"]))
         existing = cursor.fetchone()
 
         if existing:
+            prev_num = (existing["numero_pedido"] or "").strip()
+            new_num = (numero_pedido or "").strip()
+            if new_num and prev_num and new_num not in prev_num.split(","):
+                merged_num = f"{prev_num},{new_num}"
+            else:
+                merged_num = new_num or prev_num
             cursor.execute('''
                 UPDATE ventas_diarias
                 SET nombre_comercio = ?, nombre_cliente = ?, estado_visita = ?,
                     motivo_no_compra = ?, importe_total = ?, monto_contado = ?,
                     monto_fiado = ?, comision_neta = ?, es_fuera_de_ruta = ?,
-                    dia_origen = ?, timestamp = ?
+                    dia_origen = ?, numero_pedido = ?, timestamp = ?
                 WHERE id = ?
             ''', (
                 row_cliente["nombre_comercio"],
@@ -238,6 +405,7 @@ class ClientRepository:
                 comision_neta,
                 int(row_cliente["es_fuera_de_ruta"] or 0),
                 row_cliente["dia_origen"] or "",
+                merged_num,
                 now_str,
                 existing["id"]
             ))
@@ -246,8 +414,9 @@ class ClientRepository:
                 INSERT INTO ventas_diarias (
                     fecha, dia_semana, cliente_id, nombre_comercio, nombre_cliente,
                     estado_visita, motivo_no_compra, importe_total, monto_contado,
-                    monto_fiado, comision_neta, es_fuera_de_ruta, dia_origen, timestamp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    monto_fiado, comision_neta, es_fuera_de_ruta, dia_origen,
+                    numero_pedido, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 fecha,
                 row_cliente["dia_semana"],
@@ -262,8 +431,26 @@ class ClientRepository:
                 comision_neta,
                 int(row_cliente["es_fuera_de_ruta"] or 0),
                 row_cliente["dia_origen"] or "",
+                (numero_pedido or "").strip(),
                 now_str
             ))
+
+    def buscar_pedido_duplicado(self, numero_pedido: str) -> Optional[dict]:
+        num = (numero_pedido or "").strip()
+        if not num:
+            return None
+        conn = self._conn()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT fecha, dia_semana, nombre_comercio, importe_total, numero_pedido
+            FROM ventas_diarias
+            WHERE COALESCE(numero_pedido, '') != ''
+              AND (numero_pedido = ? OR ',' || numero_pedido || ',' LIKE ?)
+            ORDER BY id DESC LIMIT 1
+        ''', (num, f"%,{num},%"))
+        row = cursor.fetchone()
+        conn.close()
+        return dict(row) if row else None
 
     def registrar_visita_venta(
         self,
@@ -272,7 +459,8 @@ class ClientRepository:
         modalidad_pago: str = "CONTADO",
         monto_entregado: float = 0.0,
         porcentaje_comision: float = 5.0,
-        fecha_override: Optional[str] = None
+        fecha_override: Optional[str] = None,
+        numero_pedido: str = ""
     ) -> Optional[Cliente]:
         """
         Registra una venta en el día del cliente, impacta en ventas_diarias y
@@ -358,7 +546,8 @@ class ClientRepository:
             monto_contado=monto_contado,
             monto_fiado=monto_fiado,
             comision_neta=comision_neta,
-            now_str=now_str
+            now_str=now_str,
+            numero_pedido=numero_pedido
         )
 
         conn.commit()
@@ -374,7 +563,8 @@ class ClientRepository:
         monto_extra: float,
         a_cuenta_corriente: bool = False,
         porcentaje_comision: float = 5.0,
-        fecha_override: Optional[str] = None
+        fecha_override: Optional[str] = None,
+        numero_pedido: str = ""
     ) -> Optional[Cliente]:
         """Suma mercadería extra al pedido del día actual."""
         if monto_extra <= 0:
@@ -406,7 +596,8 @@ class ClientRepository:
             modalidad_pago=modalidad,
             monto_entregado=nuevo_contado,
             porcentaje_comision=porcentaje_comision,
-            fecha_override=fecha_override
+            fecha_override=fecha_override,
+            numero_pedido=numero_pedido
         )
 
     def registrar_no_compra(
@@ -488,7 +679,8 @@ class ClientRepository:
         monto_entregado: float = 0.0,
         porcentaje_comision: float = 5.0,
         sumar_si_ya_existe: bool = True,
-        fecha_override: Optional[str] = None
+        fecha_override: Optional[str] = None,
+        numero_pedido: str = ""
     ) -> Optional[Cliente]:
         """
         Carga un pedido de un cliente cuya ruta habitual es otro día (ej. Jueves)
@@ -526,21 +718,21 @@ class ClientRepository:
             if sumar_si_ya_existe and target.estado_visita == "COMPRO" and target.importe_venta > 0:
                 if modalidad_pago.upper() == "CUENTA_CORRIENTE":
                     return self.sumar_venta_extra(
-                        target.id, importe_total, True, porcentaje_comision, fecha_override
+                        target.id, importe_total, True, porcentaje_comision, fecha_override, numero_pedido
                     )
                 elif modalidad_pago.upper() == "CONTADO":
                     return self.sumar_venta_extra(
-                        target.id, importe_total, False, porcentaje_comision, fecha_override
+                        target.id, importe_total, False, porcentaje_comision, fecha_override, numero_pedido
                     )
                 else:
                     # Mixto sobre pedido ya existente en el mismo día
                     nuevo_total = target.importe_venta + importe_total
                     nuevo_contado = (target.monto_contado_hoy or 0.0) + max(0.0, min(monto_entregado, importe_total))
                     return self.registrar_visita_venta(
-                        target.id, nuevo_total, "PARCIAL", nuevo_contado, porcentaje_comision, fecha_override
+                        target.id, nuevo_total, "PARCIAL", nuevo_contado, porcentaje_comision, fecha_override, numero_pedido
                     )
             return self.registrar_visita_venta(
-                target.id, importe_total, modalidad_pago, monto_entregado, porcentaje_comision, fecha_override
+                target.id, importe_total, modalidad_pago, monto_entregado, porcentaje_comision, fecha_override, numero_pedido
             )
 
         # Crear tarjeta temporal Fuera de Ruta en dia_destino
@@ -568,7 +760,7 @@ class ClientRepository:
         )
         new_id = self.insertar_cliente(nuevo)
         return self.registrar_visita_venta(
-            new_id, importe_total, modalidad_pago, monto_entregado, porcentaje_comision, fecha_override
+            new_id, importe_total, modalidad_pago, monto_entregado, porcentaje_comision, fecha_override, numero_pedido
         )
 
     def registrar_cobranza(
@@ -733,7 +925,7 @@ class ClientRepository:
             for r in rows
         ]
 
-    def get_resumen_por_dias(self, limit: int = 60) -> List[ResumenDia]:
+    def get_resumen_por_dias(self, limit: int = 60, porcentaje_comision: float = 5.0) -> List[ResumenDia]:
         conn = self._conn()
         cursor = conn.cursor()
         cursor.execute('''
@@ -749,25 +941,147 @@ class ClientRepository:
                 COALESCE(SUM(CASE WHEN estado_visita = 'COMPRO' AND COALESCE(es_fuera_de_ruta, 0) = 1 THEN 1 ELSE 0 END), 0) AS pedidos_fuera_ruta
             FROM ventas_diarias
             GROUP BY fecha, dia_semana
-            ORDER BY fecha DESC, MAX(id) DESC
+            ORDER BY fecha DESC, total_bruto DESC, MAX(id) DESC
             LIMIT ?
         ''', (limit,))
         rows = cursor.fetchall()
+
+        cursor.execute("SELECT fecha, facturado_real FROM facturacion_diaria")
+        fact_map = {
+            r["fecha"]: float(r["facturado_real"])
+            for r in cursor.fetchall()
+            if r["facturado_real"] is not None and float(r["facturado_real"]) > 0
+        }
         conn.close()
-        return [
-            ResumenDia(
-                fecha=r["fecha"],
-                dia_semana=r["dia_semana"],
-                total_bruto=float(r["total_bruto"] or 0.0),
-                total_contado=float(r["total_contado"] or 0.0),
-                total_fiado=float(r["total_fiado"] or 0.0),
-                total_neto=float(r["total_neto"] or 0.0),
-                clientes_compraron=int(r["clientes_compraron"] or 0),
-                clientes_no_compraron=int(r["clientes_no_compraron"] or 0),
-                pedidos_fuera_ruta=int(r["pedidos_fuera_ruta"] or 0),
+
+        fechas_asignadas = set()
+        resultado: List[ResumenDia] = []
+        for r in rows:
+            fecha_r = r["fecha"]
+            total_bruto = float(r["total_bruto"] or 0.0)
+            total_neto = float(r["total_neto"] or 0.0)
+            fact_real = None
+            if fecha_r in fact_map and fecha_r not in fechas_asignadas:
+                fact_real = fact_map[fecha_r]
+                fechas_asignadas.add(fecha_r)
+                total_neto = calcular_ganancia_neta(fact_real, porcentaje_comision)
+
+            resultado.append(
+                ResumenDia(
+                    fecha=fecha_r,
+                    dia_semana=r["dia_semana"],
+                    total_bruto=total_bruto,
+                    total_contado=float(r["total_contado"] or 0.0),
+                    total_fiado=float(r["total_fiado"] or 0.0),
+                    total_neto=total_neto,
+                    clientes_compraron=int(r["clientes_compraron"] or 0),
+                    clientes_no_compraron=int(r["clientes_no_compraron"] or 0),
+                    pedidos_fuera_ruta=int(r["pedidos_fuera_ruta"] or 0),
+                    facturado_real=fact_real,
+                )
             )
-            for r in rows
-        ]
+        return resultado
+
+    def guardar_facturado_real_dia(
+        self,
+        fecha: str,
+        dia_semana: str = "",
+        facturado_real: Optional[float] = None,
+    ):
+        """Guarda o limpia el monto real facturado (informado en WhatsApp) para comparar vs preventa."""
+        conn = self._conn()
+        cursor = conn.cursor()
+        if facturado_real is None or float(facturado_real) <= 0:
+            cursor.execute("DELETE FROM facturacion_diaria WHERE fecha = ?", (fecha,))
+        else:
+            cursor.execute('''
+                INSERT INTO facturacion_diaria (fecha, dia_semana, facturado_real, timestamp)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(fecha) DO UPDATE SET
+                    dia_semana = COALESCE(NULLIF(excluded.dia_semana, ''), facturacion_diaria.dia_semana),
+                    facturado_real = excluded.facturado_real,
+                    timestamp = excluded.timestamp
+            ''', (fecha, dia_semana or "", round(float(facturado_real), 2), self._now_str()))
+        conn.commit()
+        conn.close()
+        self._backup_if_prod()
+
+    def get_resumen_semana_en_curso(self, porcentaje_comision: float = 5.0) -> dict:
+        """Suma automáticamente las ventas de la semana calendario actual desde el lunes."""
+        hoy = datetime.date.today()
+        lunes_semana = hoy - datetime.timedelta(days=hoy.weekday())
+        domingo_semana = lunes_semana + datetime.timedelta(days=6)
+        ini_str = lunes_semana.isoformat()
+        fin_str = domingo_semana.isoformat()
+
+        conn = self._conn()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT
+                fecha,
+                COALESCE(SUM(CASE WHEN estado_visita = 'COMPRO' THEN importe_total ELSE 0 END), 0) AS total_bruto,
+                COALESCE(SUM(CASE WHEN estado_visita = 'COMPRO' THEN comision_neta ELSE 0 END), 0) AS total_neto,
+                COALESCE(SUM(CASE WHEN estado_visita = 'COMPRO' THEN 1 ELSE 0 END), 0) AS cant_compras
+            FROM ventas_diarias
+            WHERE fecha >= ? AND fecha <= ?
+            GROUP BY fecha
+        ''', (ini_str, fin_str))
+        por_fecha = cursor.fetchall()
+
+        cursor.execute(
+            "SELECT fecha, facturado_real FROM facturacion_diaria WHERE fecha >= ? AND fecha <= ?",
+            (ini_str, fin_str),
+        )
+        fact_map = {
+            r["fecha"]: float(r["facturado_real"])
+            for r in cursor.fetchall()
+            if r["facturado_real"] is not None and float(r["facturado_real"]) > 0
+        }
+        conn.close()
+
+        preventa_bruto = 0.0
+        efectivo_bruto = 0.0
+        neto_total = 0.0
+        dias_con_actividad = 0
+        dias_con_fact_real = 0
+        total_compras = 0
+
+        fechas_vistas = set()
+        for r in por_fecha:
+            f = r["fecha"]
+            fechas_vistas.add(f)
+            br = float(r["total_bruto"] or 0.0)
+            cc = int(r["cant_compras"] or 0)
+            preventa_bruto += br
+            total_compras += cc
+            if br > 0:
+                dias_con_actividad += 1
+            if f in fact_map:
+                fr = fact_map[f]
+                efectivo_bruto += fr
+                neto_total += calcular_ganancia_neta(fr, porcentaje_comision)
+                dias_con_fact_real += 1
+            else:
+                efectivo_bruto += br
+                neto_total += float(r["total_neto"] or 0.0)
+
+        for f, fr in fact_map.items():
+            if f not in fechas_vistas:
+                efectivo_bruto += fr
+                neto_total += calcular_ganancia_neta(fr, porcentaje_comision)
+                dias_con_fact_real += 1
+
+        return {
+            "desde": ini_str,
+            "hasta": fin_str,
+            "preventa_bruto": round(preventa_bruto, 2),
+            "efectivo_bruto": round(efectivo_bruto, 2),
+            "sin_iva_efectivo": calcular_neto_sin_iva(efectivo_bruto),
+            "bolsillo_efectivo": round(neto_total, 2),
+            "dias_con_actividad": dias_con_actividad,
+            "dias_con_fact_real": dias_con_fact_real,
+            "cant_compras": total_compras,
+        }
 
     def get_detalle_ventas_dia(self, fecha: str, dia_semana: Optional[str] = None) -> List[VentaDiaria]:
         conn = self._conn()
@@ -889,6 +1203,267 @@ class ClientRepository:
         res = cursor.fetchone()[0]
         conn.close()
         return float(res) if res else 0.0
+
+    def get_cierres_semanales(self) -> List[CierreSemanal]:
+        conn = self._conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM cierres_historicos WHERE tipo='SEMANA' ORDER BY id DESC")
+        rows = cursor.fetchall()
+        conn.close()
+        resultado: List[CierreSemanal] = []
+        for r in rows:
+            raw_fecha = r["fecha"] or ""
+            if " | " in raw_fecha:
+                fecha_part, etiqueta_part = raw_fecha.split(" | ", 1)
+                fecha_limpia = fecha_part.strip()[:10]
+                etiqueta = etiqueta_part.strip() or f"Semana ({fecha_limpia})"
+            else:
+                fecha_limpia = raw_fecha[:10] if len(raw_fecha) >= 10 else raw_fecha
+                etiqueta = f"Semana del {fecha_limpia}" if fecha_limpia else f"Semana #{r['id']}"
+            bruto = float(r["total_bruto"] or 0.0)
+            resultado.append(
+                CierreSemanal(
+                    id=r["id"],
+                    fecha=fecha_limpia,
+                    etiqueta=etiqueta,
+                    total_bruto=bruto,
+                    total_sin_iva=calcular_neto_sin_iva(bruto),
+                    total_neto=float(r["total_neto"] or 0.0),
+                )
+            )
+        return resultado
+
+    def guardar_cierre_semanal(
+        self,
+        etiqueta: str,
+        total_bruto: float,
+        porcentaje_comision: float = 5.0,
+        cierre_id: Optional[int] = None,
+        fecha_override: Optional[str] = None,
+    ) -> int:
+        if total_bruto < 0:
+            raise ValueError("El monto de la semana no puede ser negativo.")
+        conn = self._conn()
+        cursor = conn.cursor()
+        fecha_base = self._today_str(fecha_override)
+        etq = (etiqueta or "").strip() or f"Semana ({fecha_base})"
+        fecha_campo = f"{fecha_base} | {etq}"
+        total_neto = calcular_ganancia_neta(float(total_bruto), porcentaje_comision)
+
+        if cierre_id is not None:
+            cursor.execute(
+                "UPDATE cierres_historicos SET fecha = ?, total_bruto = ?, total_neto = ? WHERE id = ?",
+                (fecha_campo, float(total_bruto), total_neto, cierre_id)
+            )
+            saved_id = cierre_id
+        else:
+            cursor.execute(
+                "INSERT INTO cierres_historicos (fecha, tipo, total_bruto, total_neto) VALUES (?, 'SEMANA', ?, ?)",
+                (fecha_campo, float(total_bruto), total_neto)
+            )
+            saved_id = cursor.lastrowid
+        conn.commit()
+        conn.close()
+        self._backup_if_prod()
+        return saved_id
+
+    def eliminar_cierre_semanal(self, cierre_id: int):
+        conn = self._conn()
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM cierres_historicos WHERE id = ?", (cierre_id,))
+        conn.commit()
+        conn.close()
+        self._backup_if_prod()
+
+    def eliminar_venta_diaria(self, venta_id: int):
+        """Elimina un registro puntual de ventas_diarias y limpia la tarjeta si corresponde."""
+        conn = self._conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM ventas_diarias WHERE id = ?", (venta_id,))
+        v = cursor.fetchone()
+        if not v:
+            conn.close()
+            return
+
+        now_str = self._now_str()
+        today = self._today_str()
+        cliente_id = v["cliente_id"]
+        monto_fiado = float(v["monto_fiado"] or 0.0)
+        importe_total = float(v["importe_total"] or 0.0)
+
+        cursor.execute("DELETE FROM ventas_diarias WHERE id = ?", (venta_id,))
+
+        cursor.execute("SELECT * FROM clientes WHERE id = ?", (cliente_id,))
+        cl = cursor.fetchone()
+        if cl:
+            mismo_dia = (v["fecha"] == today)
+            mismo_importe = abs(float(cl["importe_venta"] or 0.0) - importe_total) < 0.01
+            if mismo_dia or (mismo_importe and cl["estado_visita"] == v["estado_visita"]):
+                if monto_fiado > 0 and float(cl["monto_fiado_hoy"] or 0.0) > 0:
+                    revertir = min(float(cl["monto_fiado_hoy"] or 0.0), monto_fiado)
+                    nuevo_saldo = max(0.0, float(cl["saldo_deudor"] or 0.0) - revertir)
+                    root_id = self._sync_saldo_cliente(
+                        cursor, cliente_id, nuevo_saldo, int(cl["cuenta_corriente"] or 0), now_str
+                    )
+                    cursor.execute('''
+                        INSERT INTO movimientos_cc (
+                            cliente_id, nombre_comercio, fecha, tipo, monto, saldo_resultante, nota, timestamp
+                        ) VALUES (?, ?, ?, 'AJUSTE_VENTA', ?, ?, ?, ?)
+                    ''', (
+                        root_id,
+                        cl["nombre_comercio"],
+                        today,
+                        -revertir,
+                        nuevo_saldo,
+                        "Anulación de registro de venta",
+                        now_str,
+                    ))
+
+                if int(cl["es_fuera_de_ruta"] or 0) == 1:
+                    cursor.execute("DELETE FROM clientes WHERE id = ?", (cliente_id,))
+                else:
+                    cursor.execute('''
+                        UPDATE clientes
+                        SET estado_visita = 'PENDIENTE',
+                            importe_venta = 0.0,
+                            monto_contado_hoy = 0.0,
+                            monto_fiado_hoy = 0.0,
+                            motivo_no_compra = '',
+                            sincronizado = 0,
+                            ultima_modificacion = ?
+                        WHERE id = ?
+                    ''', (now_str, cliente_id))
+
+        conn.commit()
+        conn.close()
+        self._backup_if_prod()
+
+    def resetear_visita_cliente(self, cliente_id: int, fecha_override: Optional[str] = None) -> Optional[Cliente]:
+        """
+        Vuelve una tarjeta a PENDIENTE deshaciendo la visita de hoy (revierte fiado del día
+        y elimina el registro diario correspondiente, o borra la tarjeta si era Fuera de Ruta).
+        """
+        conn = self._conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM clientes WHERE id = ?", (cliente_id,))
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            return None
+
+        now_str = self._now_str()
+        today = self._today_str(fecha_override)
+
+        prev_fiado_hoy = float(row["monto_fiado_hoy"] or 0.0)
+        if prev_fiado_hoy > 0:
+            saldo_actual = float(row["saldo_deudor"] or 0.0)
+            nuevo_saldo = max(0.0, saldo_actual - prev_fiado_hoy)
+            root_id = self._sync_saldo_cliente(
+                cursor, cliente_id, nuevo_saldo, int(row["cuenta_corriente"] or 0), now_str
+            )
+            cursor.execute('''
+                INSERT INTO movimientos_cc (
+                    cliente_id, nombre_comercio, fecha, tipo, monto, saldo_resultante, nota, timestamp
+                ) VALUES (?, ?, ?, 'AJUSTE_VENTA', ?, ?, ?, ?)
+            ''', (
+                root_id,
+                row["nombre_comercio"],
+                today,
+                -prev_fiado_hoy,
+                nuevo_saldo,
+                f"Vuelto a Pendiente ({row['dia_semana']})",
+                now_str,
+            ))
+
+        cursor.execute(
+            "DELETE FROM ventas_diarias WHERE fecha = ? AND dia_semana = ? AND cliente_id = ?",
+            (today, row["dia_semana"], cliente_id),
+        )
+
+        if int(row["es_fuera_de_ruta"] or 0) == 1:
+            cursor.execute("DELETE FROM clientes WHERE id = ?", (cliente_id,))
+            conn.commit()
+            conn.close()
+            self._backup_if_prod()
+            return None
+
+        cursor.execute('''
+            UPDATE clientes
+            SET estado_visita = 'PENDIENTE',
+                importe_venta = 0.0,
+                monto_contado_hoy = 0.0,
+                monto_fiado_hoy = 0.0,
+                motivo_no_compra = '',
+                sincronizado = 0,
+                ultima_modificacion = ?
+            WHERE id = ?
+        ''', (now_str, cliente_id))
+
+        conn.commit()
+        cursor.execute("SELECT * FROM clientes WHERE id = ?", (cliente_id,))
+        updated = self._row_to_cliente(cursor.fetchone())
+        conn.close()
+        self._backup_if_prod()
+        return updated
+
+    def reiniciar_dia_ruta(self, dia_semana: str, porcentaje_comision: float = 5.0):
+        """
+        Reinicia las tarjetas del día indicado a PENDIENTE para comenzar una nueva semana,
+        eliminando los Fuera de Ruta temporales de ese día pero conservando intactos
+        el historial (ventas_diarias) y las cuentas corrientes (saldo_deudor).
+        """
+        conn = self._conn()
+        cursor = conn.cursor()
+        now_str = self._now_str()
+        today = self._today_str()
+
+        cursor.execute(
+            "SELECT * FROM clientes WHERE dia_semana = ? AND estado_visita = 'COMPRO' AND importe_venta > 0",
+            (dia_semana,),
+        )
+        for row in cursor.fetchall():
+            fecha_mod = (row["ultima_modificacion"] or "")[:10]
+            fecha_hist = fecha_mod if len(fecha_mod) == 10 else today
+            cursor.execute(
+                "SELECT id FROM ventas_diarias WHERE cliente_id = ? AND dia_semana = ? AND fecha = ?",
+                (row["id"], row["dia_semana"], fecha_hist),
+            )
+            if not cursor.fetchone():
+                imp = float(row["importe_venta"] or 0.0)
+                cont = float(row["monto_contado_hoy"] or imp)
+                fiad = float(row["monto_fiado_hoy"] or 0.0)
+                self._upsert_venta_diaria(
+                    cursor,
+                    fecha=fecha_hist,
+                    row_cliente=row,
+                    estado_visita="COMPRO",
+                    motivo_no_compra="",
+                    importe_total=imp,
+                    monto_contado=cont,
+                    monto_fiado=fiad,
+                    comision_neta=calcular_ganancia_neta(imp, porcentaje_comision),
+                    now_str=now_str,
+                )
+
+        cursor.execute(
+            "DELETE FROM clientes WHERE dia_semana = ? AND COALESCE(es_fuera_de_ruta, 0) = 1",
+            (dia_semana,),
+        )
+        cursor.execute('''
+            UPDATE clientes
+            SET estado_visita = 'PENDIENTE',
+                importe_venta = 0.0,
+                monto_contado_hoy = 0.0,
+                monto_fiado_hoy = 0.0,
+                motivo_no_compra = '',
+                sincronizado = 0,
+                ultima_modificacion = ?
+            WHERE dia_semana = ?
+        ''', (now_str, dia_semana))
+
+        conn.commit()
+        conn.close()
+        self._backup_if_prod()
 
     def cerrar_semana(self, total_bruto: float, total_neto: float, porcentaje_comision: float = 5.0):
         conn = self._conn()

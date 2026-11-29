@@ -3,6 +3,7 @@ import os
 import datetime
 import shutil
 import json
+import unicodedata
 from typing import Dict, Any
 
 def get_db_path():
@@ -86,7 +87,7 @@ CLIENTES_INICIALES = [
     ("LUNES", "Mercado Emmanuel", "Cayo Cayo Wilma"),
     ("LUNES", "Mercado La bostera", "Ortega Alicia"),
 
-    # Martes (28)
+    # Martes (30)
     ("MARTES", "Estacion de servicio Puma", ""),
     ("MARTES", "Kiosco Laberinto", "Velazquez Debora Esther"),
     ("MARTES", "Kiosco Patagonia", "Arias Antonio Alberto"),
@@ -114,40 +115,170 @@ CLIENTES_INICIALES = [
     ("MARTES", "Mercado Daniel", ""),
     ("MARTES", "Mercado La familia", "Lagunas Edgardo Francisco"),
     ("MARTES", "Mercado Juanita", "Fernandez Gustavo Ariel"),
+    ("MARTES", "Kiosco JD", "Quintero Marcelo Damian"),
+    ("MARTES", "Escuela 239 T.T", "griselda"),
     ("MARTES", "Kiosco RPM", "Salgado Paola Andrea"),
 
-    # Miercoles (5)
+    # Miercoles (27)
+    ("MIERCOLES", "Mercado Luchito", "Reyes Alejandra"),
     ("MIERCOLES", "Kiosco Benja", "Parada Karina Lorena"),
     ("MIERCOLES", "Fiambrería Cuba", "Medele Malvina Yanet"),
     ("MIERCOLES", "Supermercado Kin", "Xie Liqin"),
     ("MIERCOLES", "Mercado Martín", "Zapata Gonzales José Eliaser"),
-    ("MIERCOLES", "Panadería Nuevo Milenio", "Castiglia German")
+    ("MIERCOLES", "Panadería Nuevo Milenio", "Castiglia German"),
+    ("MIERCOLES", "Autoservicio Gabriel", "Cinco Oylo Elsa Maria"),
+    ("MIERCOLES", "Autoservicio Los Increibles", "Alder Astrid Paola"),
+    ("MIERCOLES", "Kiosco Gaby", "Olea Cristina"),
+    ("MIERCOLES", "Mercado Timon y Pumba", "Derbel Nadia"),
+    ("MIERCOLES", "Panadería mi sueño", "Rodriguez Roque Mario"),
+    ("MIERCOLES", "Fucha Rayen Margarita", ""),
+    ("MIERCOLES", "Verdulería Pallares", "Cinco Oilo Hilda"),
+    ("MIERCOLES", "Kiosco Las Flores", "Acuña Azucena Carmen"),
+    ("MIERCOLES", "VerduleriaQ Genial", "Alvarez Luis"),
+    ("MIERCOLES", "Kiosco Drugstore Vista242", "Calderón Arias Inés"),
+    ("MIERCOLES", "Mercado NEME", "San Martín Ana Beatriz"),
+    ("MIERCOLES", "Kiosco Todito", "Mendez Nestor Fabian"),
+    ("MIERCOLES", "La despensita", "Barrera Sebastian Antonio"),
+    ("MIERCOLES", "Mercado Candia", "Candia Rivera Roberto Milquiades"),
+    ("MIERCOLES", "Verdulería Ismael 1", "Aquino Colque Carlos"),
+    ("MIERCOLES", "Mercado Emanuel", "Alberto Quispe Javier"),
+    ("MIERCOLES", "Mercadito Belén", "Acchura Carlos"),
+    ("MIERCOLES", "Mercado NZ", "Zurita Cardozo Norma"),
+    ("MIERCOLES", "Mercado Emy", "Acchura Cristina Ailén"),
+    ("MIERCOLES", "Mercado Sofía", "Acchura Mallon María Isabel"),
+    ("MIERCOLES", "Mercado Luz", "Socompi Gustavo Alberto"),
+
+    # Jueves (21)
+    ("JUEVES", "Mercado Carlitos", "Sifuentes Carlos"),
+    ("JUEVES", "Mercado Mar Azul", "Godoy Viviana"),
+    ("JUEVES", "Mercadito Baltazar", "Baltazar Caseres Daniel"),
+    ("JUEVES", "Minisuper Guala", "Ormeño Santiago Pablo"),
+    ("JUEVES", "Kiosco El Conejo", "Conejero Antonio David"),
+    ("JUEVES", "Mercado Lulú", "Jofre Soto Leslie"),
+    ("JUEVES", "Mercado Los Hermanos", "Alvarez Nancy Beatriz"),
+    ("JUEVES", "Mercadito Luna", "Mendoza Cahuacira Vicenta"),
+    ("JUEVES", "Mercado MG", "Haal Roberto Juan Manuel"),
+    ("JUEVES", "Mercado La Nona", "Gelvez Esteban Ivan"),
+    ("JUEVES", "Mini Mercado Condori 2", "Jancko Condori Laureano"),
+    ("JUEVES", "Mercado Ismael 2", "Aquino Colque Carlos"),
+    ("JUEVES", "Supermercado Jazmin", "Guan Lingling"),
+    ("JUEVES", "Cotillon Acuarela", "Ferreyra Antonella Yanette"),
+    ("JUEVES", "Verdulería Las Tres Princesas", "Telao Sandra"),
+    ("JUEVES", "Fiambrería Saha", "Oviedo Camila Alejandra"),
+    ("JUEVES", "Verdulería Las Mellis", "Flores Franco Sebastián"),
+    ("JUEVES", "Carnicería El Santiagueño", "Michia Ciro"),
+    ("JUEVES", "Pollería Sol y Cande", "Sambueza Italo Leonardo"),
+    ("JUEVES", "Kiosco Flash", "Urra Graciela del Carmen"),
+    ("JUEVES", "Los Gemelos", "Telau Eliseo"),
+
+    # Viernes (3)
+    ("VIERNES", "Kiosco Amazonas", "Inostroza Grecia"),
+    ("VIERNES", "Polleria Cirito", "Vidal Nelson Fernando"),
+    ("VIERNES", "Forrajería Centenario", "Cendra Stella Maris"),
 ]
+
+
+def _norm_text(s: str) -> str:
+    txt = unicodedata.normalize("NFD", (s or "").strip().lower())
+    txt = "".join(ch for ch in txt if unicodedata.category(ch) != "Mn")
+    return " ".join(txt.split())
+
+
+def _unpack_initial_item(item, default_idx: int):
+    if len(item) >= 5:
+        dia, comercio, nombre, codigo, ubicacion = item[:5]
+    else:
+        dia, comercio, nombre = item[:3]
+        codigo = str(default_idx)
+        ubicacion = ""
+    return dia, comercio, nombre, codigo, ubicacion
+
+
+def _insert_initial_row(cursor, dia: str, codigo: str, nombre: str, comercio: str, ubicacion: str, pos: float, now_str: str):
+    cursor.execute('''
+        INSERT INTO clientes (
+            dia_semana, codigo_cliente, nombre_cliente, nombre_comercio,
+            ubicacion, hora_apertura, hora_cierre, cuenta_corriente,
+            saldo_deudor, estado_visita, importe_venta, sort_position,
+            sincronizado, ultima_modificacion, telefono, notas,
+            motivo_no_compra, monto_contado_hoy, monto_fiado_hoy,
+            es_fuera_de_ruta, dia_origen, cliente_maestro_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (
+        dia, codigo, nombre, comercio,
+        ubicacion, "", "", 0,
+        0.0, "PENDIENTE", 0.0, pos,
+        0, now_str, "", "",
+        "", 0.0, 0.0,
+        0, "", None
+    ))
 
 
 def seed_clientes(cursor):
     now_str = datetime.datetime.now().isoformat()
-    pos_map = {"LUNES": 100.0, "MARTES": 100.0, "MIERCOLES": 100.0}
-    for idx, (dia, comercio, nombre) in enumerate(CLIENTES_INICIALES, start=1):
+    pos_map: Dict[str, float] = {}
+    for idx, item in enumerate(CLIENTES_INICIALES, start=1):
+        dia, comercio, nombre, codigo, ubicacion = _unpack_initial_item(item, idx)
         pos = pos_map.get(dia, 100.0)
         pos_map[dia] = pos + 100.0
-        cursor.execute('''
-            INSERT INTO clientes (
-                dia_semana, codigo_cliente, nombre_cliente, nombre_comercio,
-                ubicacion, hora_apertura, hora_cierre, cuenta_corriente,
-                saldo_deudor, estado_visita, importe_venta, sort_position,
-                sincronizado, ultima_modificacion, telefono, notas,
-                motivo_no_compra, monto_contado_hoy, monto_fiado_hoy,
-                es_fuera_de_ruta, dia_origen, cliente_maestro_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (
-            dia, str(idx), nombre, comercio,
-            "", "", "", 0,
-            0.0, "PENDIENTE", 0.0, pos,
-            0, now_str, "", "",
-            "", 0.0, 0.0,
-            0, "", None
-        ))
+        _insert_initial_row(cursor, dia, codigo, nombre, comercio, ubicacion, pos, now_str)
+
+
+def _sync_missing_initial_clients(cursor):
+    """
+    Agrega únicamente clientes nuevos del padrón sin modificar ni borrar
+    ningún cliente existente (preserva ventas, orden, notas y cuentas corrientes).
+    """
+    now_str = datetime.datetime.now().isoformat()
+    cursor.execute("SELECT dia_semana, nombre_comercio, nombre_cliente, codigo_cliente, sort_position FROM clientes")
+    existing_rows = cursor.fetchall()
+
+    by_day: Dict[str, list] = {}
+    max_pos_by_day: Dict[str, float] = {}
+    existing_codes = set()
+    for r in existing_rows:
+        d = r["dia_semana"] or "LUNES"
+        nc = _norm_text(r["nombre_comercio"])
+        nn = _norm_text(r["nombre_cliente"])
+        by_day.setdefault(d, []).append((nc, nn))
+        pos = float(r["sort_position"] or 0.0)
+        if pos > max_pos_by_day.get(d, 0.0):
+            max_pos_by_day[d] = pos
+        cod = (r["codigo_cliente"] or "").strip()
+        if len(cod) >= 4:
+            existing_codes.add(cod)
+
+    for idx, item in enumerate(CLIENTES_INICIALES, start=1):
+        dia, comercio, nombre, codigo, ubicacion = _unpack_initial_item(item, idx)
+        nc = _norm_text(comercio)
+        nn = _norm_text(nombre)
+
+        if len(codigo) >= 4 and codigo in existing_codes:
+            continue
+
+        day_list = by_day.get(dia, [])
+        ya_existe = False
+        for ex_c, ex_n in day_list:
+            if ex_c == nc and ex_n == nn:
+                ya_existe = True
+                break
+            if ex_c == nn and ex_n == nc and nn != "":
+                ya_existe = True
+                break
+            if not nn and ex_c == nc:
+                ya_existe = True
+                break
+            if nn and ex_n == nn and (ex_c in nc or nc in ex_c):
+                ya_existe = True
+                break
+
+        if ya_existe:
+            continue
+
+        new_pos = max_pos_by_day.get(dia, 0.0) + 100.0
+        max_pos_by_day[dia] = new_pos
+        by_day.setdefault(dia, []).append((nc, nn))
+        _insert_initial_row(cursor, dia, codigo, nombre, comercio, ubicacion, new_pos, now_str)
 
 
 def get_connection(db_path: str = None):
@@ -228,6 +359,22 @@ def init_db(db_path: str = None):
             comision_neta REAL DEFAULT 0.0,
             es_fuera_de_ruta INTEGER DEFAULT 0,
             dia_origen TEXT DEFAULT '',
+            numero_pedido TEXT DEFAULT '',
+            timestamp TEXT
+        )
+    ''')
+    _ensure_columns(cursor, "ventas_diarias", {
+        "numero_pedido": "TEXT DEFAULT ''",
+    })
+    cursor.execute(
+        "UPDATE ventas_diarias SET numero_pedido = '' WHERE LOWER(TRIM(COALESCE(numero_pedido, ''))) = 'ci'"
+    )
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS facturacion_diaria (
+            fecha TEXT PRIMARY KEY,
+            dia_semana TEXT,
+            facturado_real REAL NOT NULL,
             timestamp TEXT
         )
     ''')
@@ -269,11 +416,18 @@ def init_db(db_path: str = None):
     cursor.execute("INSERT OR IGNORE INTO configuraciones (clave, valor) VALUES ('schema_version', '2')")
     cursor.execute("INSERT OR REPLACE INTO configuraciones (clave, valor) VALUES ('schema_version', '2')")
 
-    # Solo cargar clientes si la base de datos está totalmente vacía (NUNCA borrar datos existentes)
+    # Cargar clientes si está vacía, o agregar únicamente los faltantes sin tocar los existentes
     cursor.execute("SELECT count(*) FROM clientes")
     count = cursor.fetchone()[0]
     if count == 0:
         seed_clientes(cursor)
+        cursor.execute("INSERT OR REPLACE INTO configuraciones (clave, valor) VALUES ('seed_sync_version', '3')")
+    else:
+        cursor.execute("SELECT valor FROM configuraciones WHERE clave = 'seed_sync_version'")
+        sync_row = cursor.fetchone()
+        if not sync_row or sync_row[0] != "3":
+            _sync_missing_initial_clients(cursor)
+            cursor.execute("INSERT OR REPLACE INTO configuraciones (clave, valor) VALUES ('seed_sync_version', '3')")
 
     conn.commit()
     conn.close()
@@ -296,6 +450,7 @@ def export_db_to_json(db_path: str = None) -> str:
         "ventas_diarias": _dump_table("ventas_diarias"),
         "movimientos_cc": _dump_table("movimientos_cc"),
         "cierres_historicos": _dump_table("cierres_historicos"),
+        "facturacion_diaria": _dump_table("facturacion_diaria"),
         "configuraciones": _dump_table("configuraciones"),
     }
     conn.close()
@@ -321,7 +476,7 @@ def import_db_from_json(raw_json: str, db_path: str = None) -> Dict[str, Any]:
 
     try:
         cursor.execute("BEGIN")
-        for table in ["clientes", "ventas_diarias", "movimientos_cc", "cierres_historicos", "configuraciones"]:
+        for table in ["clientes", "ventas_diarias", "movimientos_cc", "cierres_historicos", "facturacion_diaria", "configuraciones"]:
             rows = data.get(table, [])
             if table == "configuraciones" and not rows:
                 continue

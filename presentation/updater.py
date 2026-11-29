@@ -13,12 +13,14 @@ from data.database import (
 from presentation.client_form import show_client_form
 from presentation.helpers import (
     copy_to_clipboard,
+    format_num_input,
     open_url,
+    parse_monto,
     set_active_input,
     show_snack,
 )
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.4"
 GITHUB_OWNER = "obsecuente"
 GITHUB_REPO = "preventista"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
@@ -84,7 +86,7 @@ def build_system_view(page: ft.Page, viewmodel):
         color=ft.Colors.BLUE_GREY_800,
     )
     btn_download_apk = ft.ElevatedButton(
-        "📲 Descargar e Instalar APK Directo",
+        "Descargar e Instalar APK Directo",
         icon=ft.Icons.CLOUD_DOWNLOAD,
         bgcolor=ft.Colors.GREEN_700,
         color=ft.Colors.WHITE,
@@ -100,7 +102,7 @@ def build_system_view(page: ft.Page, viewmodel):
     )
     tf_objetivo = ft.TextField(
         label="Objetivo Diario ($)",
-        value=str(int(viewmodel.objetivo_diario)),
+        value=format_num_input(viewmodel.objetivo_diario, zero_as_empty=False),
         keyboard_type=ft.KeyboardType.NUMBER,
         prefix="$ ",
         dense=True,
@@ -110,7 +112,7 @@ def build_system_view(page: ft.Page, viewmodel):
 
     def refresh():
         tf_comision.value = str(viewmodel.porcentaje_comision)
-        tf_objetivo.value = str(int(viewmodel.objetivo_diario))
+        tf_objetivo.value = format_num_input(viewmodel.objetivo_diario, zero_as_empty=False)
         maestros = viewmodel.repository.get_clientes_maestros()
         txt_padron.value = f"Total de comercios activos en padrón: {len(maestros)} clientes fijos."
         try:
@@ -132,13 +134,13 @@ def build_system_view(page: ft.Page, viewmodel):
                 ota_state["apk_url"] = info["apk_url"]
                 if info["is_newer"]:
                     txt_ota_status.value = (
-                        f"🎉 ¡Nueva versión disponible! {info['name']} ({info['published_at']})\n"
+                        f"Nueva versión disponible: {info['name']} ({info['published_at']})\n"
                         f"Tocá el botón verde abajo para actualizar encima SIN perder tus datos."
                     )
                     txt_ota_status.color = ft.Colors.GREEN_800
                 else:
                     txt_ota_status.value = (
-                        f"✅ Último compilado en GitHub: {info['name']} ({info['published_at']})\n"
+                        f"Último compilado en GitHub: {info['name']} ({info['published_at']})\n"
                         f"Podés re-descargar el APK directo cuando subas cambios."
                     )
                     txt_ota_status.color = ft.Colors.BLUE_900
@@ -168,8 +170,8 @@ def build_system_view(page: ft.Page, viewmodel):
 
     def on_save_settings(e):
         try:
-            porc = float((tf_comision.value or "").replace(",", ".").strip())
-            if porc < 0 or porc > 100:
+            porc = parse_monto(tf_comision.value or "", allow_zero=True)
+            if porc > 100:
                 raise ValueError()
         except ValueError:
             tf_comision.error = "Porcentaje inválido"
@@ -178,9 +180,7 @@ def build_system_view(page: ft.Page, viewmodel):
         tf_comision.error = None
 
         try:
-            obj = float((tf_objetivo.value or "").replace(",", ".").strip())
-            if obj <= 0:
-                raise ValueError()
+            obj = parse_monto(tf_objetivo.value or "")
         except ValueError:
             tf_objetivo.error = "Objetivo inválido"
             page.update()
@@ -262,16 +262,20 @@ def build_system_view(page: ft.Page, viewmodel):
             content=ft.Container(
                 width=350,
                 content=ft.Column([
-                    ft.Text(
-                        "⚠️ Esto reemplazará los datos actuales del teléfono con los del respaldo pegado.",
-                        size=12,
-                        color=ft.Colors.ORANGE_900,
-                    ),
+                    ft.Row([
+                        ft.Icon(ft.Icons.WARNING_AMBER, color=ft.Colors.ORANGE_800, size=18),
+                        ft.Text(
+                            "Esto reemplazará los datos actuales del teléfono con los del respaldo pegado.",
+                            size=12,
+                            color=ft.Colors.ORANGE_900,
+                            expand=True,
+                        ),
+                    ], spacing=6),
                     tf_json,
                 ], tight=True, spacing=8),
             ),
             actions=[
-                ft.TextButton("Cancelar", on_click=lambda ev: (page.pop_dialog(), page.update())),
+                ft.TextButton("Cancelar", on_click=lambda ev: (set_active_input(page, None), page.pop_dialog(), page.update())),
                 ft.ElevatedButton("Restaurar Ahora", on_click=confirmar_restore, bgcolor=ft.Colors.BLUE_700, color=ft.Colors.WHITE),
             ],
         )

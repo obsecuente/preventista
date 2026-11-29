@@ -1,5 +1,5 @@
 from typing import List, Callable, Optional
-from domain.models import Cliente, ResumenDia, VentaDiaria, MovimientoCC
+from domain.models import Cliente, ResumenDia, VentaDiaria, MovimientoCC, CierreSemanal
 from domain.calculations import calcular_ganancia_neta
 from data.client_repository import ClientRepository
 from presentation.helpers import get_dia_hoy
@@ -8,6 +8,7 @@ from presentation.helpers import get_dia_hoy
 class PreventaViewModel:
     def __init__(self, repository: ClientRepository):
         self.repository = repository
+        self.repository.limpiar_fuera_de_ruta_vencidos()
         self.dia_actual: str = get_dia_hoy()
         self.clientes_actuales: List[Cliente] = []
         self.filtro_estado: str = "TODOS"
@@ -25,6 +26,8 @@ class PreventaViewModel:
             self._porcentaje_comision = float(porc_str)
         except ValueError:
             self._porcentaje_comision = 5.0
+
+        self._pendientes_primero: bool = self.repository.get_configuracion("pendientes_primero", "0") == "1"
 
     def suscribir(self, callback: Callable):
         if callback not in self._listeners:
@@ -67,6 +70,15 @@ class PreventaViewModel:
         self.clientes_actuales = self.repository.get_clientes_por_dia(target)
         self.notificar_cambios()
 
+    @property
+    def pendientes_primero(self) -> bool:
+        return self._pendientes_primero
+
+    def toggle_pendientes_primero(self):
+        self._pendientes_primero = not self._pendientes_primero
+        self.repository.set_configuracion("pendientes_primero", "1" if self._pendientes_primero else "0")
+        self.notificar_cambios()
+
     def set_filtro(self, filtro: str):
         self.filtro_estado = filtro
         self.notificar_cambios()
@@ -97,6 +109,11 @@ class PreventaViewModel:
                 or q in (c.ubicacion or "").lower()
                 or q in (c.codigo_cliente or "").lower()
             ]
+        if self._pendientes_primero:
+            lista = sorted(
+                lista,
+                key=lambda c: (0 if c.estado_visita == "PENDIENTE" else 1, c.sort_position, c.id or 0),
+            )
         return lista
 
     def get_clientes_otros_dias(self, dia_actual: str, query: str = "") -> List[Cliente]:
@@ -154,6 +171,17 @@ class PreventaViewModel:
         self.notificar_cambios()
         return updated
 
+    def resetear_visita(self, cliente_id: int) -> Optional[Cliente]:
+        updated = self.repository.resetear_visita_cliente(cliente_id=cliente_id)
+        self.clientes_actuales = self.repository.get_clientes_por_dia(self.dia_actual)
+        self.notificar_cambios()
+        return updated
+
+    def reiniciar_dia_actual(self):
+        self.repository.reiniciar_dia_ruta(self.dia_actual, porcentaje_comision=self.porcentaje_comision)
+        self.clientes_actuales = self.repository.get_clientes_por_dia(self.dia_actual)
+        self.notificar_cambios()
+
     def registrar_pedido_fuera_de_ruta(
         self,
         cliente_origen_id: int,
@@ -170,6 +198,87 @@ class PreventaViewModel:
             monto_entregado=monto_entregado,
             porcentaje_comision=self.porcentaje_comision,
         )
+        self.clientes_actuales = self.repository.get_clientes_por_dia(self.dia_actual)
+        self.notificar_cambios()
+        return updated
+
+    def buscar_cliente_desde_pdf(self, datos_pdf: dict) -> Optional[Cliente]:
+        return self.repository.buscar_cliente_desde_pdf(datos_pdf, dia_preferido=self.dia_actual)
+
+    def buscar_pedido_duplicado(self, numero_pedido: str) -> Optional[dict]:
+        return self.repository.buscar_pedido_duplicado(numero_pedido)
+
+    def cargar_pedido_desde_pdf(
+        self,
+        dia_destino: str,
+        nombre_comercio: str,
+        nombre_cliente: str,
+        codigo_cliente: str,
+        direccion: str,
+        importe_total: float,
+        modalidad_pago: str = "CONTADO",
+        monto_entregado: float = 0.0,
+        cliente_existente: Optional[Cliente] = None,
+        sumar_si_compro: bool = True,
+        numero_pedido: str = "",
+    ) -> Optional[Cliente]:
+        if cliente_existente is not None:
+            self.repository.completar_metadata_si_vacia(
+                cliente_existente.id, codigo=codigo_cliente, ubicacion=direccion
+            )
+            if cliente_existente.dia_semana != dia_destino:
+                updated = self.repository.registrar_pedido_fuera_de_ruta(
+                    cliente_origen_id=cliente_existente.id,
+                    dia_destino=dia_destino,
+                    importe_total=importe_total,
+                    modalidad_pago=modalidad_pago,
+                    monto_entregado=monto_entregado,
+                    porcentaje_comision=self.porcentaje_comision,
+                    sumar_si_ya_existe=sumar_si_compro,
+                    numero_pedido=numero_pedido,
+                )
+            elif sumar_si_compro and cliente_existente.estado_visita == "COMPRO" and cliente_existente.importe_venta > 0:
+                if modalidad_pago == "CUENTA_CORRIENTE":
+                    updated = self.repository.sumar_venta_extra(
+                        cliente_existente.id, importe_total, True, self.porcentaje_comision, numero_pedido=numero_pedido
+                    )
+                elif modalidad_pago == "CONTADO":
+                    updated = self.repository.sumar_venta_extra(
+                        cliente_existente.id, importe_total, False, self.porcentaje_comision, numero_pedido=numero_pedido
+                    )
+                else:
+                    nuevo_tot = round((cliente_existente.importe_venta or 0.0) + importe_total, 2)
+                    nuevo_cont = round((cliente_existente.monto_contado_hoy or 0.0) + monto_entregado, 2)
+                    updated = self.repository.registrar_visita_venta(
+                        cliente_existente.id, nuevo_tot, "PARCIAL", nuevo_cont, self.porcentaje_comision, numero_pedido=numero_pedido
+                    )
+            else:
+                updated = self.repository.registrar_visita_venta(
+                    cliente_existente.id, importe_total, modalidad_pago, monto_entregado, self.porcentaje_comision, numero_pedido=numero_pedido
+                )
+        else:
+            nuevo = Cliente(
+                id=None,
+                dia_semana=dia_destino,
+                codigo_cliente=codigo_cliente or "",
+                nombre_cliente=nombre_cliente or "",
+                nombre_comercio=nombre_comercio,
+                ubicacion=direccion or "",
+                hora_apertura="",
+                hora_cierre="",
+                cuenta_corriente=1 if modalidad_pago in ("CUENTA_CORRIENTE", "PARCIAL") else 0,
+                saldo_deudor=0.0,
+                estado_visita="PENDIENTE",
+                importe_venta=0.0,
+                sort_position=0.0,
+                sincronizado=0,
+                ultima_modificacion="",
+            )
+            new_id = self.repository.insertar_cliente(nuevo)
+            updated = self.repository.registrar_visita_venta(
+                new_id, importe_total, modalidad_pago, monto_entregado, self.porcentaje_comision, numero_pedido=numero_pedido
+            )
+
         self.clientes_actuales = self.repository.get_clientes_por_dia(self.dia_actual)
         self.notificar_cambios()
         return updated
@@ -194,10 +303,46 @@ class PreventaViewModel:
         return self.repository.get_ventas_historicas_mes()
 
     def get_resumen_por_dias(self, limit: int = 60) -> List[ResumenDia]:
-        return self.repository.get_resumen_por_dias(limit=limit)
+        return self.repository.get_resumen_por_dias(limit=limit, porcentaje_comision=self.porcentaje_comision)
+
+    def guardar_facturado_real_dia(self, fecha: str, dia_semana: str = "", facturado_real: Optional[float] = None):
+        self.repository.guardar_facturado_real_dia(fecha=fecha, dia_semana=dia_semana, facturado_real=facturado_real)
+        self.notificar_cambios()
+
+    def get_resumen_semana_en_curso(self) -> dict:
+        return self.repository.get_resumen_semana_en_curso(porcentaje_comision=self.porcentaje_comision)
 
     def get_detalle_ventas_dia(self, fecha: str, dia_semana: Optional[str] = None) -> List[VentaDiaria]:
         return self.repository.get_detalle_ventas_dia(fecha=fecha, dia_semana=dia_semana)
+
+    def eliminar_venta_diaria(self, venta_id: int):
+        self.repository.eliminar_venta_diaria(venta_id)
+        self.clientes_actuales = self.repository.get_clientes_por_dia(self.dia_actual)
+        self.notificar_cambios()
+
+    def get_cierres_semanales(self) -> List[CierreSemanal]:
+        return self.repository.get_cierres_semanales()
+
+    def guardar_cierre_semanal(
+        self,
+        etiqueta: str,
+        total_bruto: float,
+        cierre_id: Optional[int] = None,
+        fecha_override: Optional[str] = None,
+    ) -> int:
+        res_id = self.repository.guardar_cierre_semanal(
+            etiqueta=etiqueta,
+            total_bruto=total_bruto,
+            porcentaje_comision=self.porcentaje_comision,
+            cierre_id=cierre_id,
+            fecha_override=fecha_override,
+        )
+        self.notificar_cambios()
+        return res_id
+
+    def eliminar_cierre_semanal(self, cierre_id: int):
+        self.repository.eliminar_cierre_semanal(cierre_id)
+        self.notificar_cambios()
 
     def get_clientes_con_deuda(self, incluir_habilitados_sin_deuda: bool = True) -> List[Cliente]:
         return self.repository.get_clientes_con_deuda(incluir_habilitados_sin_deuda=incluir_habilitados_sin_deuda)

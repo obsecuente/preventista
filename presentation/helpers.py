@@ -1,6 +1,7 @@
 import flet as ft
 import asyncio
 import datetime
+import os
 import re
 import urllib.parse
 
@@ -24,8 +25,47 @@ def get_dia_hoy() -> str:
 
 
 def format_ars(valor: float) -> str:
-    """Formatea montos en pesos sin decimales innecesarios."""
-    return f"${float(valor or 0.0):,.0f}"
+    """Formatea montos en pesos conservando centavos exactos cuando existen."""
+    val = round(float(valor or 0.0), 2)
+    if abs(val - round(val)) > 0.001:
+        return f"${val:,.2f}"
+    return f"${val:,.0f}"
+
+
+def format_num_input(valor: float, zero_as_empty: bool = True) -> str:
+    """Formatea un monto numérico para TextField conservando los centavos exactos."""
+    val = round(float(valor or 0.0), 2)
+    if val <= 0:
+        return "" if zero_as_empty else "0"
+    if abs(val - round(val)) > 0.001:
+        return f"{val:.2f}"
+    return str(int(round(val)))
+
+
+def parse_monto(raw: str, allow_zero: bool = False) -> float:
+    """
+    Parsea importes escritos con coma o punto decimal y separadores de miles,
+    conservando exactamente 2 decimales (centavos).
+    """
+    cleaned = (raw or "").replace("$", "").replace(" ", "").strip()
+    if not cleaned:
+        raise ValueError("Monto vacío")
+    if "." in cleaned and "," in cleaned:
+        if cleaned.rfind(".") > cleaned.rfind(","):
+            # Ej: 59,099.64
+            cleaned = cleaned.replace(",", "")
+        else:
+            # Ej: 59.099,64
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+    elif "," in cleaned:
+        if cleaned.count(",") == 1:
+            cleaned = cleaned.replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
+    val = round(float(cleaned), 2)
+    if val < 0 or (not allow_zero and val <= 0):
+        raise ValueError("Monto fuera de rango")
+    return val
 
 
 def show_snack(page: ft.Page, message: str, is_error: bool = False):
@@ -98,11 +138,28 @@ def open_maps(page: ft.Page, ubicacion: str, nombre_comercio: str = ""):
     open_url(page, url)
 
 
+def _set_ime_flag(active: bool):
+    """Crea o elimina la bandera .ime_active para que MainActivity.kt sepa si había escritura activa."""
+    try:
+        from data.database import get_db_path
+        flag_path = os.path.join(os.path.dirname(get_db_path()), ".ime_active")
+        if active:
+            os.makedirs(os.path.dirname(flag_path), exist_ok=True)
+            with open(flag_path, "w", encoding="utf-8") as f:
+                f.write("1")
+        else:
+            if os.path.exists(flag_path):
+                os.remove(flag_path)
+    except Exception:
+        pass
+
+
 def set_active_input(page: ft.Page, control):
     """
     Guarda la referencia del campo de texto activo para poder reenfocarlo
     cuando la app vuelva de segundo plano (ej. al regresar de WhatsApp).
     """
+    _set_ime_flag(control is not None)
     if not page:
         return
     try:
@@ -144,3 +201,75 @@ def get_active_input(page: ft.Page):
         pass
 
     return None
+
+
+def unfocus_active_input(page: ft.Page):
+    """Libera el FocusNode activo al salir de la app para que Android pueda reabrir el teclado al volver."""
+    active = get_active_input(page)
+    if active is None:
+        return
+    try:
+        if getattr(active, "page", None) is not None:
+            active.can_request_focus = False
+            active.update()
+    except Exception:
+        pass
+
+
+def focus_input_async(page: ft.Page, control, force_reopen: bool = False):
+    """
+    Registra el campo activo y solicita el foco asíncrono en Flet 0.86.5.
+    Si force_reopen=True, resetea brevemente can_request_focus y read_only para forzar la
+    reapertura del teclado virtual en Android manteniendo el cursor al final.
+    """
+    if not page or not control:
+        return
+    set_active_input(page, control)
+
+    async def _do_focus():
+        if force_reopen:
+            try:
+                if getattr(control, "page", None) is not None:
+                    control.can_request_focus = False
+                    control.read_only = True
+                    control.update()
+                    await asyncio.sleep(0.06)
+                    control.can_request_focus = True
+                    control.read_only = False
+                    val = str(getattr(control, "value", "") or "")
+                    if hasattr(control, "selection"):
+                        control.selection = ft.TextSelection(base_offset=len(val), extent_offset=len(val))
+                    control.update()
+            except Exception:
+                try:
+                    control.can_request_focus = True
+                    control.read_only = False
+                except Exception:
+                    pass
+            delays = (0.05, 0.20, 0.45)
+        else:
+            try:
+                if getattr(control, "page", None) is not None and not getattr(control, "can_request_focus", True):
+                    control.can_request_focus = True
+                    control.update()
+            except Exception:
+                pass
+            delays = (0.04, 0.22)
+
+        for delay in delays:
+            try:
+                await asyncio.sleep(delay)
+                if getattr(control, "page", None) is None:
+                    continue
+                if hasattr(control, "visible") and not control.visible:
+                    continue
+                await control.focus()
+            except Exception:
+                pass
+
+    try:
+        asyncio.get_running_loop()
+        asyncio.create_task(_do_focus())
+    except RuntimeError:
+        pass
+

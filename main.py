@@ -1,3 +1,4 @@
+import asyncio
 import flet as ft
 import traceback
 
@@ -7,11 +8,11 @@ def main(page: ft.Page):
         from data.database import init_db
         from data.client_repository import ClientRepository
         from presentation.viewmodel import PreventaViewModel
-        from presentation.day_view import build_day_view, open_fuera_de_ruta_dialog
+        from presentation.day_view import build_day_view, check_shared_pdfs
         from presentation.history_view import build_history_view
         from presentation.cc_view import build_cc_view
         from presentation.updater import build_system_view, APP_VERSION
-        from presentation.helpers import get_active_input
+        from presentation.helpers import get_active_input, set_active_input, focus_input_async, unfocus_active_input
 
         page.title = f"App Preventa v{APP_VERSION}"
         page.theme_mode = ft.ThemeMode.LIGHT
@@ -28,13 +29,6 @@ def main(page: ft.Page):
         repo = ClientRepository()
         viewmodel = PreventaViewModel(repo)
 
-        ruta_ctrl, refresh_ruta = build_day_view(page, viewmodel)
-        hist_ctrl, refresh_hist = build_history_view(page, viewmodel)
-        cc_ctrl, refresh_cc = build_cc_view(page, viewmodel)
-        sys_ctrl, refresh_sys = build_system_view(page, viewmodel)
-
-        tabs_controls = [ruta_ctrl, hist_ctrl, cc_ctrl, sys_ctrl]
-        tabs_refreshes = [refresh_ruta, refresh_hist, refresh_cc, refresh_sys]
         tabs_titles = [
             f"Ruta · {viewmodel.dia_actual}",
             "Historial y Finanzas",
@@ -45,22 +39,38 @@ def main(page: ft.Page):
         state = {"tab_idx": 0}
         title_txt = ft.Text(tabs_titles[0], weight=ft.FontWeight.BOLD)
 
-        body_container = ft.Container(
-            expand=True,
-            content=tabs_controls[0],
-        )
-
         def sync_active_tab_title():
             if state["tab_idx"] == 0:
                 title_txt.value = f"Ruta · {viewmodel.dia_actual}"
             else:
                 title_txt.value = tabs_titles[state["tab_idx"]]
 
+        # Suscribir la actualización del título ANTES de build_day_view para que
+        # el título cambie en el mismo frame que la ruta.
+        viewmodel.suscribir(sync_active_tab_title)
+
+        ruta_ctrl, refresh_ruta = build_day_view(page, viewmodel)
+        hist_ctrl, refresh_hist = build_history_view(page, viewmodel)
+        cc_ctrl, refresh_cc = build_cc_view(page, viewmodel)
+        sys_ctrl, refresh_sys = build_system_view(page, viewmodel)
+
+        tabs_controls = [ruta_ctrl, hist_ctrl, cc_ctrl, sys_ctrl]
+        tabs_refreshes = [refresh_ruta, refresh_hist, refresh_cc, refresh_sys]
+
+        body_container = ft.Container(
+            expand=True,
+            content=tabs_controls[0],
+        )
+
         def on_vm_change():
             sync_active_tab_title()
             idx = state["tab_idx"]
             if idx != 0:
                 tabs_refreshes[idx]()
+            try:
+                page.update()
+            except Exception:
+                pass
 
         viewmodel.suscribir(on_vm_change)
 
@@ -70,6 +80,7 @@ def main(page: ft.Page):
             except Exception:
                 idx = int(e.data or 0)
 
+            set_active_input(page, None)
             state["tab_idx"] = idx
             body_container.content = tabs_controls[idx]
             sync_active_tab_title()
@@ -107,12 +118,6 @@ def main(page: ft.Page):
             color=ft.Colors.WHITE,
             actions=[
                 ft.IconButton(
-                    ft.Icons.BOLT,
-                    tooltip="Pedido Fuera de Ruta",
-                    icon_color=ft.Colors.AMBER_300,
-                    on_click=lambda e: open_fuera_de_ruta_dialog(page, viewmodel),
-                ),
-                ft.IconButton(
                     ft.Icons.REFRESH,
                     tooltip="Actualizar vista",
                     icon_color=ft.Colors.WHITE,
@@ -121,17 +126,28 @@ def main(page: ft.Page):
             ],
         )
 
+        async def _delayed_shared_pdf_check():
+            try:
+                await asyncio.sleep(0.35)
+                check_shared_pdfs(page, viewmodel)
+            except Exception:
+                pass
+
         def on_lifecycle(e):
             try:
                 state_val = getattr(e.state, "value", str(e.state)).lower()
-                if state_val in ("resume", "show"):
+                if state_val in ("pause", "inactive", "hide"):
+                    unfocus_active_input(page)
+                elif state_val in ("resume", "show", "restart"):
+                    check_shared_pdfs(page, viewmodel)
+                    try:
+                        asyncio.get_running_loop()
+                        asyncio.create_task(_delayed_shared_pdf_check())
+                    except RuntimeError:
+                        pass
                     active = get_active_input(page)
-                    if active:
-                        try:
-                            active.focus()
-                            page.update()
-                        except Exception:
-                            pass
+                    if active is not None:
+                        focus_input_async(page, active, force_reopen=True)
             except Exception:
                 pass
 
@@ -149,6 +165,7 @@ def main(page: ft.Page):
             )
         )
         page.update()
+        check_shared_pdfs(page, viewmodel)
 
     except Exception:
         page.views.clear()

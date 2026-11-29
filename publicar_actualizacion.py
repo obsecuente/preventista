@@ -1,0 +1,428 @@
+"""
+Compila el APK firmado con el keystore fijo del proyecto y lo publica
+directamente en GitHub Releases (sin depender de GitHub Actions ni LocalSend).
+
+Uso:
+    python publicar_actualizacion.py
+    python publicar_actualizacion.py --skip-build --build-number 200
+"""
+import argparse
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+
+REPO_OWNER = "obsecuente"
+REPO_NAME = "preventista"
+DEFAULT_VERSION = "2.0.4"
+KEYSTORE_REL = os.path.join(".github", "keystore", "preventista.jks")
+KEYSTORE_PASS = "preventista2026"
+KEY_ALIAS = "upload"
+
+
+def get_github_token() -> str:
+    env_tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if env_tok:
+        return env_tok.strip()
+    proc = subprocess.run(
+        ["git", "credential", "fill"],
+        input="protocol=https\nhost=github.com\n\n",
+        text=True,
+        capture_output=True,
+    )
+    for line in proc.stdout.splitlines():
+        if line.startswith("password="):
+            return line.split("=", 1)[1].strip()
+    raise RuntimeError(
+        "No se encontró credencial de GitHub (ni GITHUB_TOKEN ni git credential)."
+    )
+
+
+def github_api(url: str, token: str, method: str = "GET", payload=None, content_type="application/json"):
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "PreventistaPublisher/2.0",
+    }
+    data = None
+    if payload is not None:
+        if isinstance(payload, (dict, list)):
+            data = json.dumps(payload).encode("utf-8")
+        else:
+            data = payload
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw else {}
+
+
+PDF_INTENT_FILTERS = """            <!-- Receptor nativo para "Compartir PDF -> App Preventa" -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" android:mimeType="application/pdf" />
+                <data android:scheme="file" android:mimeType="application/pdf" />
+            </intent-filter>
+        </activity>"""
+
+PATCHED_MAIN_ACTIVITY_KT = """package {{ cookiecutter.org_name_2 }}.{{ cookiecutter.package_name }}
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.view.inputmethod.InputMethodManager
+import io.flutter.embedding.android.FlutterActivity
+import java.io.File
+import java.io.FileOutputStream
+
+class MainActivity : FlutterActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            reopenKeyboardIfEditing()
+        }
+    }
+
+    private fun reopenKeyboardIfEditing() {
+        try {
+            val flagFile = File(applicationContext.filesDir, "data/.ime_active")
+            if (!flagFile.exists()) return
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+            for (delay in longArrayOf(150L, 380L)) {
+                window?.decorView?.postDelayed({
+                    try {
+                        if (!flagFile.exists()) return@postDelayed
+                        val targetView = currentFocus ?: window?.decorView
+                        targetView?.requestFocus()
+                        if (targetView != null) {
+                            imm.showSoftInput(targetView, InputMethodManager.SHOW_IMPLICIT)
+                        }
+                    } catch (_: Exception) {
+                    }
+                }, delay)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action ?: return
+        val uris = mutableListOf<Uri>()
+
+        when (action) {
+            Intent.ACTION_SEND -> {
+                getUriExtra(intent, Intent.EXTRA_STREAM)?.let { uris.add(it) }
+                if (uris.isEmpty()) {
+                    intent.clipData?.let { clip ->
+                        if (clip.itemCount > 0) clip.getItemAt(0).uri?.let { uris.add(it) }
+                    }
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                getUriListExtra(intent, Intent.EXTRA_STREAM)?.let { uris.addAll(it) }
+                if (uris.isEmpty()) {
+                    intent.clipData?.let { clip ->
+                        for (i in 0 until clip.itemCount) {
+                            clip.getItemAt(i).uri?.let { uris.add(it) }
+                        }
+                    }
+                }
+            }
+            Intent.ACTION_VIEW -> {
+                intent.data?.let { uris.add(it) }
+            }
+        }
+
+        if (uris.isEmpty()) return
+
+        val sharedDir = File(applicationContext.filesDir, "data/shared_pdfs")
+        if (!sharedDir.exists()) sharedDir.mkdirs()
+
+        val ts = System.currentTimeMillis()
+        uris.forEachIndexed { idx, uri ->
+            saveIfPdf(uri, sharedDir, "shared_${ts}_${idx}")
+        }
+
+        intent.action = ""
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getUriExtra(intent: Intent, name: String): Uri? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(name, Uri::class.java)
+        } else {
+            intent.getParcelableExtra(name)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getUriListExtra(intent: Intent, name: String): ArrayList<Uri>? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableArrayListExtra(name, Uri::class.java)
+        } else {
+            intent.getParcelableArrayListExtra(name)
+        }
+    }
+
+    private fun saveIfPdf(uri: Uri, sharedDir: File, baseName: String) {
+        try {
+            val mime = contentResolver.getType(uri)?.lowercase() ?: ""
+            val uriStr = uri.toString().lowercase()
+            contentResolver.openInputStream(uri)?.use { input ->
+                val tmpFile = File(sharedDir, "$baseName.tmp")
+                val header = ByteArray(5)
+                val firstRead = input.read(header)
+                if (firstRead <= 0) return
+
+                val isPdfHeader = firstRead >= 4 &&
+                    header[0] == '%'.code.toByte() &&
+                    header[1] == 'P'.code.toByte() &&
+                    header[2] == 'D'.code.toByte() &&
+                    header[3] == 'F'.code.toByte()
+
+                if (!isPdfHeader && !mime.contains("pdf") && !uriStr.contains(".pdf")) {
+                    return
+                }
+
+                FileOutputStream(tmpFile).use { out ->
+                    out.write(header, 0, firstRead)
+                    input.copyTo(out)
+                }
+                val finalFile = File(sharedDir, "$baseName.pdf")
+                if (!tmpFile.renameTo(finalFile)) {
+                    tmpFile.copyTo(finalFile, overwrite = true)
+                    tmpFile.delete()
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+}
+"""
+
+
+def prepare_patched_template(root_dir: str) -> str:
+    """Prepara una copia del template oficial de Flet con soporte nativo para Compartir PDF en Android."""
+    import flet.version
+    from flet_cli.utils.template_cache import get_cached_template_zip
+    from flet_cli.commands.build_base import DEFAULT_TEMPLATE_URL
+
+    flet_ver = flet.version.flet_version
+    template_zip = get_cached_template_zip(DEFAULT_TEMPLATE_URL.format(version=flet_ver), flet_ver)
+
+    patched_root = os.path.join(root_dir, "build", "_patched_template")
+    if os.path.exists(patched_root):
+        shutil.rmtree(patched_root, ignore_errors=True)
+    os.makedirs(patched_root, exist_ok=True)
+
+    with zipfile.ZipFile(template_zip, "r") as z:
+        z.extractall(patched_root)
+
+    template_dir = os.path.join(patched_root, "build")
+    manifest_path = os.path.join(
+        template_dir, "{{cookiecutter.out_dir}}", "android", "app", "src", "main", "AndroidManifest.xml"
+    )
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        manifest_txt = f.read()
+    if "android.intent.action.SEND" not in manifest_txt:
+        if "        </activity>" not in manifest_txt:
+            raise RuntimeError("No se encontró </activity> en AndroidManifest.xml del template.")
+        manifest_txt = manifest_txt.replace("        </activity>", PDF_INTENT_FILTERS, 1)
+        with open(manifest_path, "w", encoding="utf-8") as f:
+            f.write(manifest_txt)
+
+    main_kt_path = os.path.join(
+        template_dir,
+        "{{cookiecutter.out_dir}}",
+        "android",
+        "app",
+        "src",
+        "main",
+        "kotlin",
+        "{{ cookiecutter.kotlin_dir }}",
+        "MainActivity.kt",
+    )
+    with open(main_kt_path, "w", encoding="utf-8") as f:
+        f.write(PATCHED_MAIN_ACTIVITY_KT)
+
+    return template_dir
+
+
+def build_signed_apk(root_dir: str, version: str, build_number: int) -> str:
+    keystore_path = os.path.abspath(os.path.join(root_dir, KEYSTORE_REL))
+    if not os.path.exists(keystore_path):
+        raise FileNotFoundError(f"No se encontró el keystore en {keystore_path}")
+
+    patched_template_dir = prepare_patched_template(root_dir)
+
+    env = os.environ.copy()
+    local_sdk = os.path.join(env.get("LOCALAPPDATA", ""), "Android", "Sdk")
+    if not env.get("ANDROID_HOME") and os.path.isdir(local_sdk):
+        env["ANDROID_HOME"] = local_sdk
+
+    cmd = [
+        "flet",
+        "build",
+        "apk",
+        "--yes",
+        "--clear-cache",
+        "--no-rich-output",
+        "--template",
+        patched_template_dir,
+        "--exclude",
+        "preventa.db",
+        "preventa.db.backup",
+        "test_db.py",
+        "publicar_actualizacion.py",
+        "--org",
+        "com.brokicode",
+        "--product",
+        "App Preventa",
+        "--build-version",
+        version,
+        "--build-number",
+        str(build_number),
+        "--android-signing-key-store",
+        keystore_path,
+        "--android-signing-key-store-password",
+        KEYSTORE_PASS,
+        "--android-signing-key-password",
+        KEYSTORE_PASS,
+        "--android-signing-key-alias",
+        KEY_ALIAS,
+    ]
+    print("Ejecutando:", " ".join(cmd))
+    subprocess.run(cmd, cwd=root_dir, env=env, check=True)
+    pypdf_matches = glob.glob(os.path.join(root_dir, "build", "site-packages", "*", "pypdf"))
+    if not pypdf_matches:
+        raise RuntimeError("Error: pypdf no quedó empaquetado en build/site-packages.")
+    print("Dependencia pypdf empaquetada OK en:", pypdf_matches[0])
+    return find_and_normalize_apk(root_dir)
+
+
+def find_and_normalize_apk(root_dir: str) -> str:
+    apk_dir = os.path.join(root_dir, "build", "apk")
+    apks = sorted(glob.glob(os.path.join(apk_dir, "*.apk")), key=os.path.getmtime, reverse=True)
+    if not apks:
+        raise FileNotFoundError(f"No se encontró ningún APK en {apk_dir}")
+    target = os.path.join(apk_dir, "app-release.apk")
+    if os.path.abspath(apks[0]) != os.path.abspath(target):
+        shutil.copy2(apks[0], target)
+    return target
+
+
+def publish_release(apk_path: str, tag_name: str, release_name: str, token: str):
+    base_api = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}"
+
+    # Verificar si ya existe un release con ese tag
+    release = None
+    try:
+        release = github_api(f"{base_api}/releases/tags/{urllib.parse.quote(tag_name)}", token)
+        print(f"Release existente encontrado para {tag_name} (id={release['id']}).")
+    except urllib.error.HTTPError as ex:
+        if ex.code != 404:
+            raise
+
+    if release is None:
+        release = github_api(
+            f"{base_api}/releases",
+            token,
+            method="POST",
+            payload={
+                "tag_name": tag_name,
+                "target_commitish": "main",
+                "name": release_name,
+                "body": (
+                    "Compilación firmada con keystore fijo (actualizable encima sin perder datos).\n"
+                    "Descargá e instalá `app-release.apk` directamente desde la app o desde este release."
+                ),
+                "draft": False,
+                "prerelease": False,
+                "make_latest": "true",
+            },
+        )
+        print(f"Release creado: {release.get('html_url')}")
+    else:
+        for asset in release.get("assets", []):
+            if asset.get("name") == "app-release.apk":
+                github_api(f"{base_api}/releases/assets/{asset['id']}", token, method="DELETE")
+                print("Asset app-release.apk anterior eliminado.")
+
+    upload_url = release["upload_url"].split("{")[0] + "?name=app-release.apk"
+    print(f"Subiendo {apk_path} ({os.path.getsize(apk_path) / (1024*1024):.1f} MB)...")
+    with open(apk_path, "rb") as f:
+        apk_bytes = f.read()
+
+    uploaded = github_api(
+        upload_url,
+        token,
+        method="POST",
+        payload=apk_bytes,
+        content_type="application/vnd.android.package-archive",
+    )
+    print("APK publicado con éxito:")
+    print("  Descarga directa:", uploaded.get("browser_download_url"))
+    print("  Release URL:", release.get("html_url"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Compilar y publicar APK en GitHub Releases.")
+    parser.add_argument("--version", default=DEFAULT_VERSION, help="Versión base (ej: 2.0.0)")
+    parser.add_argument("--build-number", type=int, default=int(time.strftime("%y%m%d%H")), help="Build number incremental")
+    parser.add_argument("--skip-build", action="store_true", help="Publica el APK ya compilado sin recompilar")
+    args = parser.parse_args()
+
+    root_dir = os.path.dirname(os.path.abspath(__file__))
+    if args.skip_build:
+        apk_path = find_and_normalize_apk(root_dir)
+    else:
+        apk_path = build_signed_apk(root_dir, args.version, args.build_number)
+
+    parts = args.version.split(".")
+    major_minor = ".".join(parts[:2]) if len(parts) >= 2 else args.version
+    tag_name = f"v{major_minor}.{args.build_number}"
+    release_name = f"App Preventa v{args.version} (Build #{args.build_number})"
+    token = get_github_token()
+    publish_release(apk_path, tag_name, release_name, token)
+
+
+if __name__ == "__main__":
+    main()

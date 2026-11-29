@@ -71,3 +71,14 @@ class ResumenDia:
     clientes_compraron: int
     clientes_no_compraron: int
     pedidos_fuera_ruta: int
+    facturado_real: Optional[float] = None
+
+
+@dataclass
+class CierreSemanal:
+    id: Optional[int]
+    fecha: str
+    etiqueta: str
+    total_bruto: float
+    total_sin_iva: float
+    total_neto: float
