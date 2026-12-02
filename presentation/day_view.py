@@ -447,11 +447,6 @@ def open_pdf_confirm_dialog(page: ft.Page, viewmodel, datos_pdf: dict, queue: li
         value=True,
         visible=False,
     )
-    sw_auto_return = ft.Switch(
-        label="Volver a Patagonia Preventa al terminar",
-        value=True,
-        visible=bool(came_from_share),
-    )
 
     def _update_match_ui():
         cl = selected_match["cliente"]
@@ -608,10 +603,8 @@ def open_pdf_confirm_dialog(page: ft.Page, viewmodel, datos_pdf: dict, queue: li
 
     def _finish_share_flow():
         if came_from_share:
-            want_return = bool(sw_auto_return.value)
             clear_came_from_share_flag()
-            if want_return:
-                trigger_return_to_sender_app()
+            trigger_return_to_sender_app()
 
     def _next_in_queue():
         if queue:
@@ -624,10 +617,7 @@ def open_pdf_confirm_dialog(page: ft.Page, viewmodel, datos_pdf: dict, queue: li
         set_active_input(page, None)
         page.pop_dialog()
         page.update()
-        if not queue and came_from_share:
-            clear_came_from_share_flag()
-        elif queue:
-            _next_in_queue()
+        _next_in_queue()
 
     def confirmar(e):
         comercio = (tf_comercio.value or "").strip()
@@ -761,7 +751,6 @@ def open_pdf_confirm_dialog(page: ft.Page, viewmodel, datos_pdf: dict, queue: li
                 rg_container,
                 tf_entregado,
                 sw_sumar,
-                sw_auto_return,
             ], tight=True, scroll=ft.ScrollMode.AUTO, spacing=7),
         ),
         actions=[
@@ -788,11 +777,6 @@ def open_pdf_batch_dialog(page: ft.Page, viewmodel, pedidos_list: list, came_fro
         value=dia_hoy,
         options=[ft.dropdown.Option(d) for d in DIAS_SEMANA],
         dense=True,
-    )
-    sw_auto_return = ft.Switch(
-        label="Volver a Patagonia Preventa al terminar",
-        value=True,
-        visible=bool(came_from_share),
     )
 
     row_states = []
@@ -889,6 +873,7 @@ def open_pdf_batch_dialog(page: ft.Page, viewmodel, pedidos_list: list, came_fro
         page.update()
         if came_from_share:
             clear_came_from_share_flag()
+            trigger_return_to_sender_app()
 
     def confirmar_lote(e):
         seleccionados = []
@@ -928,7 +913,6 @@ def open_pdf_batch_dialog(page: ft.Page, viewmodel, pedidos_list: list, came_fro
         if dia_dest != viewmodel.dia_actual:
             viewmodel.cambiar_dia(dia_dest)
 
-        want_return = came_from_share and bool(sw_auto_return.value)
         if came_from_share:
             clear_came_from_share_flag()
 
@@ -939,7 +923,7 @@ def open_pdf_batch_dialog(page: ft.Page, viewmodel, pedidos_list: list, came_fro
             page,
             f"Lote cargado en {dia_dest}: {res['ventas']} ventas ({format_ars(res['total_sumado'])}), {res['visitas']} visitas, {res['fuera_ruta']} fuera de ruta.",
         )
-        if want_return:
+        if came_from_share:
             trigger_return_to_sender_app()
 
     dlg_lote = ft.AlertDialog(
@@ -957,7 +941,6 @@ def open_pdf_batch_dialog(page: ft.Page, viewmodel, pedidos_list: list, came_fro
                     height=290,
                     content=ft.Column(controls=list_controls, spacing=6, scroll=ft.ScrollMode.AUTO),
                 ),
-                sw_auto_return,
             ], tight=True, spacing=8),
         ),
         actions=[

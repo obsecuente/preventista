@@ -1,6 +1,6 @@
 [project]
 name = "preventista"
-version = "2.1.1"
+version = "2.1.2"
 description = "App Preventa - Mano Derecha del Vendedor"
 requires-python = ">=3.10"
 dependencies = [

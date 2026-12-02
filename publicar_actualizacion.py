@@ -23,7 +23,7 @@ import zipfile
 
 REPO_OWNER = "obsecuente"
 REPO_NAME = "preventista"
-DEFAULT_VERSION = "2.1.1"
+DEFAULT_VERSION = "2.1.2"
 KEYSTORE_REL = os.path.join(".github", "keystore", "preventista.jks")
 KEYSTORE_PASS = "preventista2026"
 KEY_ALIAS = "upload"
@@ -449,10 +449,12 @@ def verify_apk_integrity(apk_path: str):
             upd_bytes = az.read("presentation/updater.pyc")
             dv_bytes = az.read("presentation/day_view.pyc")
             repo_bytes = az.read("data/client_repository.pyc")
-            if b"2.1.1" not in upd_bytes:
-                raise RuntimeError("assets/app.zip contiene un updater.pyc desactualizado (no tiene 2.1.1).")
+            if b"2.1.2" not in upd_bytes:
+                raise RuntimeError("assets/app.zip contiene un updater.pyc desactualizado (no tiene 2.1.2).")
             if b"open_pdf_batch_dialog" not in dv_bytes:
                 raise RuntimeError("assets/app.zip contiene un day_view.pyc desactualizado.")
+            if b"Volver a Patagonia" in dv_bytes:
+                raise RuntimeError("assets/app.zip todavía contiene el switch 'Volver a Patagonia'.")
             if b"get_resumen_mensual_por_ganancia" not in repo_bytes:
                 raise RuntimeError("assets/app.zip no contiene get_resumen_mensual_por_ganancia.")
 
