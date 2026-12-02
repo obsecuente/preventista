@@ -6,8 +6,14 @@ from domain.calculations import (
     calcular_progreso_barra,
     calcular_ticket_promedio,
 )
-from domain.models import ResumenDia, CierreSemanal
+from domain.models import ResumenDia, CierreSemanal, CierreMensual
 from presentation.helpers import format_ars, format_num_input, parse_monto, show_snack, set_active_input
+
+MESES_ES = {
+    1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril",
+    5: "Mayo", 6: "Junio", 7: "Julio", 8: "Agosto",
+    9: "Septiembre", 10: "Octubre", 11: "Noviembre", 12: "Diciembre",
+}
 
 
 def build_history_view(page: ft.Page, viewmodel):
@@ -372,6 +378,184 @@ def build_history_view(page: ft.Page, viewmodel):
         page.show_dialog(dlg)
         page.update()
 
+    def open_cerrar_mes_dialog(e):
+        semanas_activas = viewmodel.get_cierres_semanales()
+        ventas_ruta = viewmodel.get_totales_semana_actual()
+        porc = viewmodel.porcentaje_comision
+
+        if not semanas_activas and ventas_ruta <= 0:
+            show_snack(page, "No hay semanas cerradas ni ventas actuales para armar un cierre mensual.", is_error=True)
+            return
+
+        hoy = datetime.date.today()
+        ref_date = hoy
+        if semanas_activas:
+            try:
+                fechas_sem = [datetime.date.fromisoformat((s.fecha or "")[:10]) for s in semanas_activas if s.fecha]
+                if fechas_sem:
+                    ref_date = min(fechas_sem)
+            except Exception:
+                pass
+        default_periodo = f"{MESES_ES.get(ref_date.month, str(ref_date.month))} {ref_date.year}"
+
+        tf_periodo = ft.TextField(
+            label="Nombre del Mes / Período *",
+            value=default_periodo,
+            dense=True,
+            on_focus=lambda ev: set_active_input(page, ev.control),
+        )
+        sw_incluir_ruta = ft.Switch(
+            label=f"Incluir semana actual abierta ({format_ars(ventas_ruta)})",
+            value=(ventas_ruta > 0),
+            visible=(ventas_ruta > 0),
+        )
+        tf_ajuste_real = ft.TextField(
+            label="Facturado Real del mes ($, opcional)",
+            hint_text="Dejalo vacío si usás el estimativo",
+            keyboard_type=ft.KeyboardType.NUMBER,
+            prefix="$ ",
+            dense=True,
+            on_focus=lambda ev: set_active_input(page, ev.control),
+        )
+
+        selected_ids = {s.id: True for s in semanas_activas if s.id is not None}
+        txt_preview = ft.Text(size=12, weight=ft.FontWeight.W_600, color=ft.Colors.BLUE_900)
+
+        def _update_preview(_=None):
+            bruto_sel = sum(
+                float(s.total_bruto or 0.0)
+                for s in semanas_activas
+                if selected_ids.get(s.id, False)
+            )
+            if sw_incluir_ruta.visible and sw_incluir_ruta.value:
+                bruto_sel += float(ventas_ruta or 0.0)
+
+            real_val = 0.0
+            raw_r = (tf_ajuste_real.value or "").strip()
+            if raw_r:
+                try:
+                    real_val = parse_monto(raw_r, allow_zero=True)
+                except ValueError:
+                    real_val = 0.0
+
+            base = real_val if real_val > 0 else bruto_sel
+            s_iva = calcular_neto_sin_iva(base)
+            com = calcular_ganancia_neta(base, porc)
+            lines = [f"Preventa seleccionada: {format_ars(bruto_sel)}"]
+            if real_val > 0:
+                lines.append(f"Facturado real tomado: {format_ars(real_val)}")
+            lines.append(f"Sin IVA (÷1.21): {format_ars(s_iva)}")
+            lines.append(f"Bolsillo estimado ({porc:g}%): {format_ars(com)}")
+            txt_preview.value = "\n".join(lines)
+            try:
+                txt_preview.update()
+            except Exception:
+                pass
+
+        week_checks = []
+        for s in semanas_activas:
+            cb = ft.Checkbox(
+                label=f"{s.etiqueta} ({s.fecha}) · {format_ars(s.total_bruto)}",
+                value=True,
+            )
+
+            def _on_cb(ev, sid=s.id, box=cb):
+                selected_ids[sid] = bool(box.value)
+                _update_preview()
+
+            cb.on_change = _on_cb
+            week_checks.append(cb)
+
+        sw_incluir_ruta.on_change = _update_preview
+        tf_ajuste_real.on_change = _update_preview
+        _update_preview()
+
+        def confirmar_mes(ev):
+            periodo = (tf_periodo.value or "").strip()
+            if not periodo:
+                tf_periodo.error = "Ingresá un nombre de mes"
+                page.update()
+                return
+            tf_periodo.error = None
+
+            s_ids = [sid for sid, ok in selected_ids.items() if ok]
+            incluir_ruta = bool(sw_incluir_ruta.visible and sw_incluir_ruta.value)
+            if not s_ids and not incluir_ruta:
+                show_snack(page, "Seleccioná al menos una semana o la ruta actual.", is_error=True)
+                return
+
+            ajuste_val = 0.0
+            raw_r = (tf_ajuste_real.value or "").strip()
+            if raw_r:
+                try:
+                    ajuste_val = parse_monto(raw_r, allow_zero=True)
+                except ValueError:
+                    tf_ajuste_real.error = "Monto inválido"
+                    page.update()
+                    return
+                tf_ajuste_real.error = None
+
+            cierre_m = viewmodel.cerrar_mes(
+                periodo=periodo,
+                semana_ids=s_ids,
+                incluir_ruta_actual=incluir_ruta,
+                ajuste_facturado_real=ajuste_val,
+            )
+            set_active_input(page, None)
+            page.pop_dialog()
+            state["tab"] = "MES"
+            refresh()
+            show_snack(
+                page,
+                f"Mes '{cierre_m.periodo}' cerrado ({cierre_m.cantidad_semanas} sem. · {format_ars(cierre_m.total_bruto)}).",
+            )
+
+        dlg_mes = ft.AlertDialog(
+            modal=True,
+            title=ft.Row([
+                ft.Icon(ft.Icons.CALENDAR_MONTH, color=ft.Colors.PURPLE_700, size=22),
+                ft.Text("Cerrar Mes (Estimativo)", weight=ft.FontWeight.BOLD, size=16),
+            ], spacing=6),
+            content=ft.Container(
+                width=360,
+                content=ft.Column([
+                    tf_periodo,
+                    ft.Text("Semanas a incluir en este mes:", size=12, weight=ft.FontWeight.BOLD),
+                    ft.Column(week_checks, spacing=2) if week_checks else ft.Text("No hay semanas cerradas previas.", size=11, color=ft.Colors.GREY_600),
+                    sw_incluir_ruta,
+                    tf_ajuste_real,
+                    ft.Container(
+                        bgcolor=ft.Colors.PURPLE_50,
+                        border=ft.Border.all(1, ft.Colors.PURPLE_200),
+                        border_radius=8,
+                        padding=10,
+                        content=ft.Column([
+                            txt_preview,
+                            ft.Text(
+                                "Nota: Este cierre es estimativo hasta contrastar con la facturación real / faltantes de stock.",
+                                size=10,
+                                color=ft.Colors.PURPLE_900,
+                                italic=True,
+                            ),
+                        ], spacing=4),
+                    ),
+                ], tight=True, scroll=ft.ScrollMode.AUTO, spacing=8),
+            ),
+            actions=[
+                ft.TextButton("Cancelar", on_click=lambda ev: (set_active_input(page, None), page.pop_dialog(), page.update())),
+                ft.ElevatedButton(
+                    "Confirmar Cierre",
+                    icon=ft.Icons.CHECK_CIRCLE,
+                    bgcolor=ft.Colors.PURPLE_700,
+                    color=ft.Colors.WHITE,
+                    on_click=confirmar_mes,
+                ),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        page.show_dialog(dlg_mes)
+        page.update()
+
     def on_reiniciar_mes(e):
         def confirmar(ev):
             viewmodel.reiniciar_mes()
@@ -405,6 +589,7 @@ def build_history_view(page: ft.Page, viewmodel):
         ventas_semana = viewmodel.get_totales_semana_actual()
         ventas_historico = viewmodel.get_historico_mes()
         ventas_mes = ventas_semana + ventas_historico
+        semanas_activas_dash = viewmodel.get_cierres_semanales()
 
         sin_iva_semana = calcular_neto_sin_iva(ventas_semana)
         neto_semana = calcular_ganancia_neta(ventas_semana, porc)
@@ -423,39 +608,71 @@ def build_history_view(page: ft.Page, viewmodel):
             return r.facturado_real if (r.facturado_real and r.facturado_real > 0) else r.total_bruto
         mejor_dia = max(dias_con_ventas, key=_efectivo_dia) if dias_con_ventas else None
 
+        hoy_ym = datetime.date.today().strftime("%Y-%m")
+        tiene_mes_anterior = any((s.fecha or "")[:7] < hoy_ym for s in semanas_activas_dash if len(s.fecha or "") >= 7)
+        aviso_mes_txt = ""
+        if tiene_mes_anterior:
+            aviso_mes_txt = "Tenés semanas de un mes anterior mezcladas en el acumulado. Tocá 'Cerrar Mes' para separar períodos."
+        elif len(semanas_activas_dash) >= 4:
+            aviso_mes_txt = f"Ya acumulaste {len(semanas_activas_dash)} semanas en este período. Podes tocar 'Cerrar Mes' para liquidar el estimativo."
+
+        dash_controls = [
+            ft.Row([
+                ft.Text("Resumen Financiero", weight=ft.FontWeight.BOLD, size=18, color=ft.Colors.BLUE_900),
+                ft.IconButton(ft.Icons.DELETE_FOREVER, icon_color=ft.Colors.RED_600, tooltip="Reiniciar Mes", on_click=on_reiniciar_mes),
+            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+
+            ft.Text(f"Semana Actual (Bruto): {format_ars(ventas_semana)} / {format_ars(obj_semanal)}", weight=ft.FontWeight.BOLD, size=14),
+            ft.Text(f"Sin IVA (÷1.21): {format_ars(sin_iva_semana)}  ·  Bolsillo ({porc:g}%): {format_ars(neto_semana)}", size=12, color=ft.Colors.GREEN_800, weight=ft.FontWeight.W_600),
+            ft.ProgressBar(value=prog_sem, height=10, border_radius=5, color=ft.Colors.BLUE_600, bgcolor=ft.Colors.BLUE_100),
+
+            ft.Divider(height=8),
+
+            ft.Text(f"Mes Acumulado (Bruto): {format_ars(ventas_mes)} / {format_ars(obj_mensual)}", weight=ft.FontWeight.BOLD, size=14),
+            ft.Text(f"Sin IVA (÷1.21): {format_ars(sin_iva_mes)}  ·  Bolsillo ({porc:g}%): {format_ars(neto_mes)}", size=12, color=ft.Colors.GREEN_800, weight=ft.FontWeight.W_600),
+            ft.ProgressBar(value=prog_mes, height=10, border_radius=5, color=ft.Colors.PURPLE_500, bgcolor=ft.Colors.PURPLE_100),
+        ]
+        if aviso_mes_txt:
+            dash_controls.append(
+                ft.Container(
+                    bgcolor=ft.Colors.ORANGE_50,
+                    border=ft.Border.all(1, ft.Colors.ORANGE_300),
+                    border_radius=8,
+                    padding=8,
+                    content=ft.Row([
+                        ft.Icon(ft.Icons.EVENT_NOTE, color=ft.Colors.ORANGE_800, size=18),
+                        ft.Text(aviso_mes_txt, size=11, color=ft.Colors.ORANGE_900, weight=ft.FontWeight.W_600, expand=True),
+                    ], spacing=6),
+                )
+            )
+        dash_controls.extend([
+            ft.Container(height=2),
+            ft.Row([
+                ft.ElevatedButton(
+                    "Cerrar Semana",
+                    icon=ft.Icons.ARCHIVE,
+                    on_click=on_cerrar_semana,
+                    bgcolor=ft.Colors.ORANGE_600,
+                    color=ft.Colors.WHITE,
+                    expand=True,
+                ),
+                ft.ElevatedButton(
+                    "Cerrar Mes",
+                    icon=ft.Icons.CALENDAR_MONTH,
+                    on_click=open_cerrar_mes_dialog,
+                    bgcolor=ft.Colors.PURPLE_700,
+                    color=ft.Colors.WHITE,
+                    expand=True,
+                ),
+            ], spacing=8),
+        ])
+
         dash_card = ft.Container(
             bgcolor=ft.Colors.WHITE,
             border_radius=12,
             border=ft.Border.all(1, ft.Colors.GREY_300),
             padding=14,
-            content=ft.Column([
-                ft.Row([
-                    ft.Text("Resumen Financiero", weight=ft.FontWeight.BOLD, size=18, color=ft.Colors.BLUE_900),
-                    ft.IconButton(ft.Icons.DELETE_FOREVER, icon_color=ft.Colors.RED_600, tooltip="Reiniciar Mes", on_click=on_reiniciar_mes),
-                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-
-                ft.Text(f"Semana Actual (Bruto): {format_ars(ventas_semana)} / {format_ars(obj_semanal)}", weight=ft.FontWeight.BOLD, size=14),
-                ft.Text(f"Sin IVA (÷1.21): {format_ars(sin_iva_semana)}  ·  Bolsillo ({porc:g}%): {format_ars(neto_semana)}", size=12, color=ft.Colors.GREEN_800, weight=ft.FontWeight.W_600),
-                ft.ProgressBar(value=prog_sem, height=10, border_radius=5, color=ft.Colors.BLUE_600, bgcolor=ft.Colors.BLUE_100),
-
-                ft.Divider(height=8),
-
-                ft.Text(f"Mes Acumulado (Bruto): {format_ars(ventas_mes)} / {format_ars(obj_mensual)}", weight=ft.FontWeight.BOLD, size=14),
-                ft.Text(f"Sin IVA (÷1.21): {format_ars(sin_iva_mes)}  ·  Bolsillo ({porc:g}%): {format_ars(neto_mes)}", size=12, color=ft.Colors.GREEN_800, weight=ft.FontWeight.W_600),
-                ft.ProgressBar(value=prog_mes, height=10, border_radius=5, color=ft.Colors.PURPLE_500, bgcolor=ft.Colors.PURPLE_100),
-
-                ft.Container(height=4),
-                ft.Row([
-                    ft.ElevatedButton(
-                        "Cerrar Semana",
-                        icon=ft.Icons.ARCHIVE,
-                        on_click=on_cerrar_semana,
-                        bgcolor=ft.Colors.ORANGE_600,
-                        color=ft.Colors.WHITE,
-                        expand=True,
-                    ),
-                ]),
-            ], spacing=6),
+            content=ft.Column(dash_controls, spacing=6),
         )
         dashboard_col.controls.append(dash_card)
 
@@ -519,8 +736,11 @@ def build_history_view(page: ft.Page, viewmodel):
                 )
             )
 
-        # Selector Por Día / Por Semana
-        is_dia = state["tab"] == "DIA"
+        # Selector Por Día / Por Semana / Por Mes
+        tab_actual = state["tab"]
+        is_dia = tab_actual == "DIA"
+        is_sem = tab_actual == "SEMANA"
+        is_mes = tab_actual == "MES"
         content_col.controls.append(
             ft.Row([
                 ft.ElevatedButton(
@@ -535,11 +755,19 @@ def build_history_view(page: ft.Page, viewmodel):
                     "Por Semana",
                     icon=ft.Icons.BAR_CHART,
                     expand=True,
-                    bgcolor=ft.Colors.BLUE_800 if not is_dia else ft.Colors.WHITE,
-                    color=ft.Colors.WHITE if not is_dia else ft.Colors.BLUE_GREY_800,
+                    bgcolor=ft.Colors.BLUE_800 if is_sem else ft.Colors.WHITE,
+                    color=ft.Colors.WHITE if is_sem else ft.Colors.BLUE_GREY_800,
                     on_click=lambda e: switch_tab("SEMANA"),
                 ),
-            ], spacing=8)
+                ft.ElevatedButton(
+                    "Por Mes",
+                    icon=ft.Icons.CALENDAR_MONTH,
+                    expand=True,
+                    bgcolor=ft.Colors.PURPLE_700 if is_mes else ft.Colors.WHITE,
+                    color=ft.Colors.WHITE if is_mes else ft.Colors.BLUE_GREY_800,
+                    on_click=lambda e: switch_tab("MES"),
+                ),
+            ], spacing=6)
         )
 
         if is_dia:
@@ -660,7 +888,7 @@ def build_history_view(page: ft.Page, viewmodel):
                         content=ft.Column(col_card, spacing=6),
                     )
                     content_col.controls.append(card)
-        else:
+        elif is_sem:
             # Vista Por Semana
             content_col.controls.append(
                 ft.Row([
@@ -755,6 +983,93 @@ def build_history_view(page: ft.Page, viewmodel):
                                     ], spacing=0, tight=True),
                                 ]),
                                 _build_metric_badges(s.total_bruto, porc),
+                            ], spacing=4),
+                        )
+                    )
+        else:
+            # Vista Por Mes
+            content_col.controls.append(
+                ft.Row([
+                    ft.Text("Historial por Mes (Cierres Mensuales)", weight=ft.FontWeight.BOLD, size=14, color=ft.Colors.PURPLE_900, expand=True),
+                    ft.ElevatedButton(
+                        "+ Cerrar Mes",
+                        icon=ft.Icons.CALENDAR_MONTH,
+                        bgcolor=ft.Colors.PURPLE_700,
+                        color=ft.Colors.WHITE,
+                        on_click=open_cerrar_mes_dialog,
+                    ),
+                ], vertical_alignment=ft.CrossAxisAlignment.CENTER)
+            )
+            meses = viewmodel.get_cierres_mensuales()
+            if not meses:
+                content_col.controls.append(
+                    ft.Container(
+                        padding=20,
+                        bgcolor=ft.Colors.WHITE,
+                        border_radius=10,
+                        border=ft.Border.all(1, ft.Colors.GREY_200),
+                        content=ft.Column([
+                            ft.Icon(ft.Icons.CALENDAR_MONTH, size=38, color=ft.Colors.GREY_400),
+                            ft.Text("Todavía no cerraste ningún mes.", color=ft.Colors.GREY_600, weight=ft.FontWeight.W_500),
+                            ft.Text(
+                                "Cuando completes 4 semanas o cambie el mes, tocá 'Cerrar Mes' para separar períodos sin mezclar acumulados.",
+                                size=12,
+                                color=ft.Colors.GREY_500,
+                                text_align=ft.TextAlign.CENTER,
+                            ),
+                        ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6),
+                    )
+                )
+            else:
+                for m in meses:
+                    def on_borrar_mes(ev, mes_obj=m):
+                        def confirmar_del(e2):
+                            viewmodel.eliminar_cierre_mensual(mes_obj.id)
+                            page.pop_dialog()
+                            refresh()
+                            show_snack(page, f"Cierre mensual '{mes_obj.periodo}' eliminado.")
+
+                        dlg_del_m = ft.AlertDialog(
+                            modal=True,
+                            title=ft.Text("Eliminar Cierre Mensual", weight=ft.FontWeight.BOLD),
+                            content=ft.Text(f"¿Eliminar el registro de cierre '{mes_obj.periodo}'?"),
+                            actions=[
+                                ft.TextButton("Cancelar", on_click=lambda e2: (page.pop_dialog(), page.update())),
+                                ft.ElevatedButton("Eliminar", on_click=confirmar_del, bgcolor=ft.Colors.RED_700, color=ft.Colors.WHITE),
+                            ],
+                        )
+                        page.show_dialog(dlg_del_m)
+                        page.update()
+
+                    base_mes = m.total_bruto
+                    tiene_real = abs(m.total_bruto - m.total_preventa) > 0.01
+                    sub_mes = f"Cerrado el {m.fecha_cierre} · {m.cantidad_semanas} semanas"
+                    if tiene_real:
+                        sub_mes += f"\nPreventa estimada: {format_ars(m.total_preventa)} | Base liquidada: {format_ars(m.total_bruto)}"
+                    if m.detalle:
+                        sub_mes += f"\n{m.detalle}"
+
+                    content_col.controls.append(
+                        ft.Container(
+                            bgcolor=ft.Colors.WHITE,
+                            border=ft.Border.all(1, ft.Colors.PURPLE_200),
+                            border_radius=10,
+                            padding=12,
+                            content=ft.Column([
+                                ft.Row([
+                                    ft.Column([
+                                        ft.Text(m.periodo, weight=ft.FontWeight.BOLD, size=15, color=ft.Colors.PURPLE_900),
+                                        ft.Text(sub_mes, size=11, color=ft.Colors.BLUE_GREY_700),
+                                    ], expand=True, spacing=2),
+                                    ft.IconButton(
+                                        ft.Icons.DELETE_OUTLINE,
+                                        icon_color=ft.Colors.RED_600,
+                                        tooltip="Eliminar cierre mensual",
+                                        icon_size=20,
+                                        on_click=on_borrar_mes,
+                                    ),
+                                ]),
+                                _build_metric_badges(base_mes, porc, bolsillo_override=m.total_neto),
                             ], spacing=4),
                         )
                     )

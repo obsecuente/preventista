@@ -18,8 +18,14 @@ from domain.calculations import (
     calcular_ticket_promedio,
     calcular_restante_objetivo,
 )
-from domain.pdf_parser import parse_pedido_text
+from domain.pdf_parser import parse_pedido_text, parse_pedidos_text
+from domain.route_optimizer import (
+    parse_coords_from_text,
+    optimizar_recorrido_2opt,
+    build_google_maps_multi_stop_url,
+)
 from presentation.helpers import format_ars, format_num_input, parse_monto
+from presentation.viewmodel import PreventaViewModel
 
 
 class TestAppPreventistaV2(unittest.TestCase):
@@ -448,6 +454,283 @@ Dirección: MARIANO MORENO 102 Total Pedido: $170,415.84
         self.repo.reiniciar_dia_ruta("MARTES")
         self.assertEqual(self.repo.get_cliente_by_id(martes_c.id).estado_visita, "PENDIENTE")
         self.assertEqual(len(self.repo.get_detalle_ventas_dia(hoy_str, "MARTES")), 1)
+
+    def test_10_pdf_visita_tipo_acr_fuera_ruta_y_lote_masivo(self):
+        # 1. VISITA ($0.00, 10000 *******VISITA*******) -> es_visita=True, modalidad_sugerida=NO_COMPRO
+        txt_visita = """PEDIDO Nro: 2484 Fecha: 02/12/26
+Codigo de cliente: 94156949
+Nombre: VERDULERIA CLARA
+Comercio: MENDOZA OROPEZA AUGUSTO
+Direccion: PERU 415
+Provincia: Neuquen - Centenario
+Tipo: C
+CUIT: RI 94156949
+10000 *******VISITA******* 1,00 0,00 0,00
+Total: 0,00"""
+        p_vis = parse_pedidos_text(txt_visita)[0]
+        self.assertTrue(p_vis["es_visita"])
+        self.assertEqual(p_vis["modalidad_sugerida"], "NO_COMPRO")
+        self.assertAlmostEqual(p_vis["total_pedido"], 0.0)
+        self.assertIn("Centenario", p_vis["direccion_completa"])
+
+        # 2. Tipo A -> Fiado CC, Tipo C -> Contado, Tipo R -> Contado
+        for tipo, esperado in (("A", "CUENTA_CORRIENTE"), ("C", "CONTADO"), ("R", "CONTADO")):
+            sample = f"""PEDIDO Nro: 249{tipo} Fecha: 02/12/26
+Codigo de cliente: 12345
+Nombre: KIOSCO PRUEBA
+Comercio: PEREZ JUAN
+Direccion: SAN MARTIN 100
+Tipo: {tipo}
+Total: 50000,00"""
+            parsed = parse_pedidos_text(sample)[0]
+            self.assertEqual(parsed["tipo_comprobante"], tipo)
+            self.assertEqual(parsed["modalidad_sugerida"], esperado)
+
+        # 3. Listado de pedidos multi-bloque ("Codigo cliente:" + Comercio de 2 líneas)
+        listado_txt = """Listado de pedidos
+Pedido: 2512
+Codigo cliente: 13148382
+Comercio: VERDULERIA GENIAL
+ALVAREZ LUIS
+Direccion: CUBA 1591
+Localidad: Centenario
+Provincia: Neuquen
+Tipo: C
+CUIT: MON 13148382
+Total: 235567,36
+
+Pedido: 2511
+Codigo cliente: 26414363
+Comercio: PANADERIA MI SUENO
+RODRIGUEZ ROQUE
+Direccion: CUBA 51
+Tipo: A
+Total: 45770,97
+"""
+        lote = parse_pedidos_text(listado_txt)
+        self.assertEqual(len(lote), 2)
+        self.assertEqual(lote[0]["numero_pedido"], "2512")
+        self.assertEqual(lote[0]["nombre_comercio"], "VERDULERIA GENIAL")
+        self.assertEqual(lote[0]["nombre_cliente"], "ALVAREZ LUIS")
+        self.assertEqual(lote[1]["modalidad_sugerida"], "CUENTA_CORRIENTE")
+
+        # 4. Cliente de JUEVES cargado por PDF estando hoy en MIERCOLES -> crea Fuera de Ruta en MIERCOLES y no toca JUEVES
+        vm = PreventaViewModel(self.repo)
+        vm.cambiar_dia("MIERCOLES")
+        jueves_c = self.repo.get_clientes_por_dia("JUEVES")[0]
+        vm.cargar_pedido_desde_pdf(
+            dia_destino="MIERCOLES",
+            nombre_comercio=jueves_c.nombre_comercio,
+            nombre_cliente=jueves_c.nombre_cliente,
+            codigo_cliente=jueves_c.codigo_cliente,
+            direccion=jueves_c.ubicacion,
+            importe_total=82000.0,
+            modalidad_pago="CUENTA_CORRIENTE",
+            cliente_existente=jueves_c,
+            numero_pedido="9001",
+        )
+        miercoles_list = self.repo.get_clientes_por_dia("MIERCOLES")
+        fr_items = [c for c in miercoles_list if c.es_fuera_de_ruta == 1 and c.dia_origen == "JUEVES"]
+        self.assertEqual(len(fr_items), 1)
+        self.assertAlmostEqual(fr_items[0].importe_venta, 82000.0)
+        jueves_refresh = self.repo.get_cliente_by_id(jueves_c.id)
+        self.assertEqual(jueves_refresh.estado_visita, "PENDIENTE")
+        self.assertAlmostEqual(jueves_refresh.saldo_deudor, 82000.0)
+
+        # 5. Cargar PDF visita ($0) -> NO_COMPRO y lote mixto
+        c_mierc = [c for c in miercoles_list if c.es_fuera_de_ruta == 0][0]
+        vm.cargar_pedido_desde_pdf(
+            dia_destino="MIERCOLES",
+            nombre_comercio=c_mierc.nombre_comercio,
+            nombre_cliente=c_mierc.nombre_cliente,
+            codigo_cliente=c_mierc.codigo_cliente,
+            direccion=c_mierc.ubicacion,
+            importe_total=0.0,
+            cliente_existente=c_mierc,
+            numero_pedido="2484",
+            es_visita=True,
+            motivo_visita="Visita sin pedido",
+        )
+        self.assertEqual(self.repo.get_cliente_by_id(c_mierc.id).estado_visita, "NO_COMPRO")
+        self.assertAlmostEqual(self.repo.get_cliente_by_id(c_mierc.id).importe_venta, 0.0)
+
+        res_lote = vm.cargar_lote_pedidos_pdf(
+            [
+                {
+                    "seleccionado": True,
+                    "nombre_comercio": "Nuevo Lote SA",
+                    "nombre_cliente": "Tester",
+                    "codigo_cliente": "778899",
+                    "direccion": "Belgrano 200",
+                    "importe_total": 50000.0,
+                    "modalidad_pago": "CONTADO",
+                    "numero_pedido": "9901",
+                    "es_visita": False,
+                },
+                {
+                    "seleccionado": True,
+                    "nombre_comercio": "Nuevo Visita",
+                    "nombre_cliente": "Tester 2",
+                    "codigo_cliente": "778800",
+                    "direccion": "Belgrano 202",
+                    "importe_total": 0.0,
+                    "modalidad_pago": "NO_COMPRO",
+                    "numero_pedido": "9902",
+                    "es_visita": True,
+                },
+            ],
+            dia_destino="MIERCOLES",
+        )
+        self.assertEqual(res_lote["ventas"], 1)
+        self.assertEqual(res_lote["visitas"], 1)
+        self.assertAlmostEqual(res_lote["total_sumado"], 50000.0)
+
+    def test_11_sucursales_espejo_junior_y_cochi(self):
+        # Caso 1: MERCADO EL JUNIOR (44664338) vs MERCADO EL JUNIOR 2 (4338)
+        j1_id = self.repo.insertar_cliente(
+            Cliente(
+                id=None,
+                dia_semana="LUNES",
+                codigo_cliente="44664338",
+                nombre_cliente="MARCHESINI MARCELO JOAQUIN",
+                nombre_comercio="MERCADO EL JUNIOR",
+                ubicacion="MAMA MARGARITA Y VICENTE CONSOLI",
+                hora_apertura="",
+                hora_cierre="",
+                cuenta_corriente=1,
+                saldo_deudor=129664.23,
+                estado_visita="PENDIENTE",
+                importe_venta=0.0,
+                sort_position=999.0,
+                sincronizado=0,
+                ultima_modificacion="",
+                telefono="",
+                cuit="MON 44664338",
+            )
+        )
+        pdf_j2 = {
+            "codigo_cliente": "4338",
+            "cuit": "RI 4338",
+            "nombre_comercio": "MERCADO EL JUNIOR 2",
+            "nombre_cliente": "MARCHESINI MARCELO JOAQUIN",
+            "direccion": "GUATEMALA 630",
+        }
+        # NO debe pisar al Junior 1
+        self.assertIsNone(self.repo.buscar_cliente_desde_pdf(pdf_j2, dia_preferido="LUNES"))
+        padre_detectado = self.repo.buscar_sucursal_padre_desde_pdf(pdf_j2)
+        self.assertIsNotNone(padre_detectado)
+        self.assertEqual(padre_detectado.id, j1_id)
+
+        vm = PreventaViewModel(self.repo)
+        vm.cambiar_dia("LUNES")
+        j2_cl = vm.cargar_pedido_desde_pdf(
+            dia_destino="LUNES",
+            nombre_comercio="MERCADO EL JUNIOR 2",
+            nombre_cliente="MARCHESINI MARCELO JOAQUIN",
+            codigo_cliente="4338",
+            direccion="GUATEMALA 630",
+            importe_total=100830.18,
+            modalidad_pago="CUENTA_CORRIENTE",
+            cuit="RI 4338",
+            cliente_padre_id=padre_detectado.id,
+        )
+        grupo = vm.get_sucursales_grupo(j2_cl.id)
+        self.assertEqual(len(grupo), 2)
+        self.assertAlmostEqual(sum(g.saldo_deudor for g in grupo), 129664.23 + 100830.18, places=2)
+
+        # Caso 2: MERCADO COCHI (43372871) vs MERCADO COCHI 2 (2871)
+        cochi1_id = self.repo.insertar_cliente(
+            Cliente(
+                id=None,
+                dia_semana="MARTES",
+                codigo_cliente="43372871",
+                nombre_cliente="MERCADO COCHI TITULAR",
+                nombre_comercio="MERCADO COCHI",
+                ubicacion="CENTRO 100",
+                hora_apertura="",
+                hora_cierre="",
+                cuenta_corriente=1,
+                saldo_deudor=0.0,
+                estado_visita="PENDIENTE",
+                importe_venta=0.0,
+                sort_position=999.0,
+                sincronizado=0,
+                ultima_modificacion="",
+                telefono="",
+                cuit="20-43372871-9",
+            )
+        )
+        pdf_cochi2 = {
+            "codigo_cliente": "2871",
+            "cuit": "",
+            "nombre_comercio": "MERCADO COCHI 2",
+            "nombre_cliente": "MERCADO COCHI TITULAR",
+            "direccion": "NORTE 200",
+        }
+        self.assertIsNone(self.repo.buscar_cliente_desde_pdf(pdf_cochi2, dia_preferido="MARTES"))
+        padre_cochi = self.repo.buscar_sucursal_padre_desde_pdf(pdf_cochi2)
+        self.assertIsNotNone(padre_cochi)
+        self.assertEqual(padre_cochi.id, cochi1_id)
+
+    def test_12_cierre_mensual_reorden_filtrado_y_optimizador_2opt(self):
+        # 1. Cierre mensual separa semanas de meses anteriores
+        s1_id = self.repo.guardar_cierre_semanal("Semana 1 Nov", 1000000.0, 5.0, fecha_override="2026-11-10")
+        s2_id = self.repo.guardar_cierre_semanal("Semana 2 Nov", 1500000.0, 5.0, fecha_override="2026-11-17")
+        c_lunes = self.repo.get_clientes_por_dia("LUNES")[0]
+        self.repo.registrar_visita_venta(c_lunes.id, 500000.0, "CONTADO", 0.0, 5.0)
+
+        vm = PreventaViewModel(self.repo)
+        cierre = vm.cerrar_mes(
+            periodo="Noviembre 2026",
+            semana_ids=[s1_id, s2_id],
+            incluir_ruta_actual=True,
+            ajuste_facturado_real=0.0,
+        )
+        self.assertEqual(cierre.periodo, "Noviembre 2026")
+        self.assertAlmostEqual(cierre.total_preventa, 3000000.0)
+        self.assertAlmostEqual(cierre.total_bruto, 3000000.0)
+        self.assertAlmostEqual(cierre.total_sin_iva, calcular_neto_sin_iva(3000000.0))
+        self.assertEqual(len(self.repo.get_cierres_semanales()), 0)
+        self.assertAlmostEqual(vm.get_historico_mes(), 0.0)
+        meses = vm.get_cierres_mensuales()
+        self.assertEqual(len(meses), 1)
+        self.assertEqual(meses[0].periodo, "Noviembre 2026")
+
+        # 2. Reordenamiento universal bajo filtro activo (PENDIENTES) persiste en BD
+        vm.cambiar_dia("MARTES")
+        vm.set_filtro("PENDIENTES")
+        filtrados_antes = vm.get_clientes_filtrados()
+        self.assertGreaterEqual(len(filtrados_antes), 2)
+        c0_id, c1_id = filtrados_antes[0].id, filtrados_antes[1].id
+        vm.reordenar_clientes("MARTES", 0, 1)
+        vm.cargar_clientes_por_dia("MARTES")
+        filtrados_despues = vm.get_clientes_filtrados()
+        self.assertEqual(filtrados_despues[0].id, c1_id)
+        self.assertEqual(filtrados_despues[1].id, c0_id)
+
+        # 3. Parseo GPS, 2-opt más corto y tramos <= 9 paradas en Google Maps
+        self.assertEqual(parse_coords_from_text("https://maps.google.com/?q=-38.8295,-68.1321"), (-38.8295, -68.1321))
+        mk = lambda idx, lat, lon: Cliente(
+            id=idx, dia_semana="LUNES", codigo_cliente="", nombre_cliente="", nombre_comercio=f"C{idx}",
+            ubicacion=f"Calle {idx}", hora_apertura="", hora_cierre="", cuenta_corriente=0, saldo_deudor=0.0,
+            estado_visita="PENDIENTE", importe_venta=0.0, sort_position=idx * 100.0, sincronizado=0,
+            ultima_modificacion="", latitud=lat, longitud=lon,
+        )
+        desordenados = [
+            mk(1, -38.830, -68.130),
+            mk(2, -38.850, -68.150),
+            mk(3, -38.832, -68.131),
+            mk(4, -38.840, -68.140),
+        ]
+        ordenados, sin_c, dist_km = optimizar_recorrido_2opt(desordenados)
+        self.assertEqual(len(sin_c), 0)
+        self.assertEqual([c.id for c in ordenados], [1, 3, 4, 2])
+        self.assertGreater(dist_km, 0.0)
+
+        muchos = [mk(i, -38.83 - i * 0.001, -68.13) for i in range(1, 13)]
+        tramos = build_google_maps_multi_stop_url(muchos, chunk_size=9)
+        self.assertEqual(len(tramos), 2)
+        self.assertIn("google.com/maps/dir/", tramos[0][1])
 
 
 if __name__ == "__main__":

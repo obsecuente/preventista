@@ -267,6 +267,12 @@ def build_cc_view(page: ft.Page, viewmodel):
             or q in (c.dia_semana or "").lower()
         ]
 
+        maestros_todos = viewmodel.repository.get_clientes_maestros()
+        grupos = {}
+        for mc in maestros_todos:
+            root_g = mc.cliente_padre_id or mc.id
+            grupos.setdefault(root_g, []).append(mc)
+
         list_cc.controls.clear()
         if not filtrados:
             list_cc.controls.append(
@@ -288,61 +294,85 @@ def build_cc_view(page: ft.Page, viewmodel):
         else:
             for c in filtrados:
                 saldo = float(c.saldo_deudor or 0.0)
+                root_g = c.cliente_padre_id or c.id
+                sucursales_g = grupos.get(root_g, [])
+                badge_grupo = None
+                if len(sucursales_g) > 1:
+                    total_grupo = sum(float(s.saldo_deudor or 0.0) for s in sucursales_g)
+                    badge_grupo = ft.Container(
+                        bgcolor=ft.Colors.TEAL_50,
+                        border=ft.Border.all(1, ft.Colors.TEAL_200),
+                        border_radius=6,
+                        padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+                        content=ft.Text(
+                            f"Sucursales vinculadas ({len(sucursales_g)}) · Deuda total grupo: {format_ars(total_grupo)}",
+                            size=11,
+                            weight=ft.FontWeight.W_600,
+                            color=ft.Colors.TEAL_900,
+                        ),
+                    )
+
+                card_rows = [
+                    ft.Row([
+                        ft.Column([
+                            ft.Text(c.nombre_comercio, weight=ft.FontWeight.BOLD, size=15),
+                            ft.Text(
+                                f"{c.nombre_cliente or 'Sin encargado'} · Ruta {c.dia_semana}",
+                                size=12,
+                                color=ft.Colors.GREY_700,
+                            ),
+                        ], expand=True, spacing=2),
+                        ft.Container(
+                            bgcolor=ft.Colors.AMBER_100 if saldo > 0 else ft.Colors.GREEN_100,
+                            padding=ft.Padding.symmetric(horizontal=10, vertical=5),
+                            border_radius=8,
+                            content=ft.Text(
+                                format_ars(saldo),
+                                weight=ft.FontWeight.BOLD,
+                                size=15,
+                                color=ft.Colors.ORANGE_900 if saldo > 0 else ft.Colors.GREEN_900,
+                            ),
+                        ),
+                    ]),
+                ]
+                if badge_grupo is not None:
+                    card_rows.append(badge_grupo)
+                card_rows.append(
+                    ft.Row([
+                        ft.ElevatedButton(
+                            "Cobrar",
+                            icon=ft.Icons.PAYMENTS,
+                            bgcolor=ft.Colors.GREEN_700,
+                            color=ft.Colors.WHITE,
+                            disabled=(saldo <= 0),
+                            on_click=lambda e, cl=c: open_cobro_dialog(page, viewmodel, cl, on_done=refresh),
+                        ),
+                        ft.OutlinedButton(
+                            "Movimientos",
+                            icon=ft.Icons.RECEIPT_LONG,
+                            on_click=lambda e, cl=c: open_movimientos_dialog(page, viewmodel, cl),
+                        ),
+                        ft.IconButton(
+                            ft.Icons.CHAT,
+                            icon_color=ft.Colors.GREEN_700,
+                            tooltip="Enviar estado por WhatsApp",
+                            on_click=lambda e, cl=c: enviar_whatsapp_cc(cl),
+                        ),
+                        ft.IconButton(
+                            ft.Icons.EDIT,
+                            icon_color=ft.Colors.BLUE_700,
+                            tooltip="Ajustar saldo manualmente",
+                            on_click=lambda e, cl=c: open_ajuste_saldo_dialog(page, viewmodel, cl, on_done=refresh),
+                        ),
+                    ], wrap=True, spacing=4)
+                )
+
                 card = ft.Container(
                     bgcolor=ft.Colors.WHITE,
                     border=ft.Border.all(1, ft.Colors.AMBER_300 if saldo > 0 else ft.Colors.GREY_300),
                     border_radius=12,
                     padding=12,
-                    content=ft.Column([
-                        ft.Row([
-                            ft.Column([
-                                ft.Text(c.nombre_comercio, weight=ft.FontWeight.BOLD, size=15),
-                                ft.Text(
-                                    f"{c.nombre_cliente or 'Sin encargado'} · Ruta {c.dia_semana}",
-                                    size=12,
-                                    color=ft.Colors.GREY_700,
-                                ),
-                            ], expand=True, spacing=2),
-                            ft.Container(
-                                bgcolor=ft.Colors.AMBER_100 if saldo > 0 else ft.Colors.GREEN_100,
-                                padding=ft.Padding.symmetric(horizontal=10, vertical=5),
-                                border_radius=8,
-                                content=ft.Text(
-                                    format_ars(saldo),
-                                    weight=ft.FontWeight.BOLD,
-                                    size=15,
-                                    color=ft.Colors.ORANGE_900 if saldo > 0 else ft.Colors.GREEN_900,
-                                ),
-                            ),
-                        ]),
-                        ft.Row([
-                            ft.ElevatedButton(
-                                "Cobrar",
-                                icon=ft.Icons.PAYMENTS,
-                                bgcolor=ft.Colors.GREEN_700,
-                                color=ft.Colors.WHITE,
-                                disabled=(saldo <= 0),
-                                on_click=lambda e, cl=c: open_cobro_dialog(page, viewmodel, cl, on_done=refresh),
-                            ),
-                            ft.OutlinedButton(
-                                "Movimientos",
-                                icon=ft.Icons.RECEIPT_LONG,
-                                on_click=lambda e, cl=c: open_movimientos_dialog(page, viewmodel, cl),
-                            ),
-                            ft.IconButton(
-                                ft.Icons.CHAT,
-                                icon_color=ft.Colors.GREEN_700,
-                                tooltip="Enviar estado por WhatsApp",
-                                on_click=lambda e, cl=c: enviar_whatsapp_cc(cl),
-                            ),
-                            ft.IconButton(
-                                ft.Icons.EDIT,
-                                icon_color=ft.Colors.BLUE_700,
-                                tooltip="Ajustar saldo manualmente",
-                                on_click=lambda e, cl=c: open_ajuste_saldo_dialog(page, viewmodel, cl, on_done=refresh),
-                            ),
-                        ], wrap=True, spacing=4),
-                    ], spacing=8),
+                    content=ft.Column(card_rows, spacing=8),
                 )
                 list_cc.controls.append(card)
 

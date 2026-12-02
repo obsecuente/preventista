@@ -129,13 +129,92 @@ def open_whatsapp(page: ft.Page, telefono: str = "", texto: str = ""):
     open_url(page, url)
 
 
-def open_maps(page: ft.Page, ubicacion: str, nombre_comercio: str = ""):
-    query_text = (ubicacion or "").strip() or (nombre_comercio or "").strip()
+def open_maps(
+    page: ft.Page,
+    ubicacion: str,
+    nombre_comercio: str = "",
+    latitud: float = None,
+    longitud: float = None,
+    mapa_url: str = "",
+):
+    from domain.route_optimizer import parse_coords_from_text, build_full_address
+
+    if latitud is not None and longitud is not None:
+        url = f"https://www.google.com/maps/search/?api=1&query={latitud},{longitud}"
+        open_url(page, url)
+        return
+
+    url_directa = (mapa_url or "").strip()
+    if url_directa.startswith("http"):
+        open_url(page, url_directa)
+        return
+
+    coords = parse_coords_from_text(ubicacion or "")
+    if coords is not None:
+        url = f"https://www.google.com/maps/search/?api=1&query={coords[0]},{coords[1]}"
+        open_url(page, url)
+        return
+
+    full_addr = build_full_address((ubicacion or "").strip())
+    query_text = full_addr or (nombre_comercio or "").strip()
     if not query_text:
         show_snack(page, "Este cliente no tiene dirección cargada.", is_error=True)
         return
     url = f"https://www.google.com/maps/search/?api=1&query={urllib.parse.quote(query_text)}"
     open_url(page, url)
+
+
+def _flag_file_path(filename: str) -> str:
+    from data.database import get_db_path
+    return os.path.join(os.path.dirname(get_db_path()), filename)
+
+
+def has_came_from_share_flag() -> bool:
+    """Indica si el usuario llegó a la app compartiendo un PDF desde otra app."""
+    try:
+        return os.path.exists(_flag_file_path(".came_from_share"))
+    except Exception:
+        return False
+
+
+def clear_came_from_share_flag():
+    try:
+        p = _flag_file_path(".came_from_share")
+        if os.path.exists(p):
+            os.remove(p)
+    except Exception:
+        pass
+
+
+def trigger_return_to_sender_app():
+    """
+    Limpia banderas de compartir y solicita a MainActivity.kt devolver el foco
+    a la app emisora (ej. Patagonia Preventa) ejecutando moveTaskToBack(true).
+    """
+    clear_came_from_share_flag()
+    _set_ime_flag(False)
+
+    async def _signal():
+        try:
+            await asyncio.sleep(0.35)
+            p = _flag_file_path(".return_to_sender")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("1")
+        except Exception:
+            pass
+
+    try:
+        asyncio.get_running_loop()
+        asyncio.create_task(_signal())
+    except RuntimeError:
+        try:
+            p = _flag_file_path(".return_to_sender")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("1")
+        except Exception:
+            pass
 
 
 def _set_ime_flag(active: bool):
@@ -204,7 +283,11 @@ def get_active_input(page: ft.Page):
 
 
 def unfocus_active_input(page: ft.Page):
-    """Libera el FocusNode activo al salir de la app para que Android pueda reabrir el teclado al volver."""
+    """
+    Libera brevemente el FocusNode activo al salir de la app y garantiza que
+    can_request_focus vuelva a True automáticamente si no llega resume rápido,
+    evitando que el campo quede bloqueado sin responder en pantalla.
+    """
     active = get_active_input(page)
     if active is None:
         return
@@ -212,6 +295,22 @@ def unfocus_active_input(page: ft.Page):
         if getattr(active, "page", None) is not None:
             active.can_request_focus = False
             active.update()
+
+            async def _safety_restore():
+                await asyncio.sleep(0.45)
+                try:
+                    if getattr(active, "page", None) is not None and not getattr(active, "can_request_focus", True):
+                        active.can_request_focus = True
+                        active.read_only = False
+                        active.update()
+                except Exception:
+                    pass
+
+            try:
+                asyncio.get_running_loop()
+                asyncio.create_task(_safety_restore())
+            except RuntimeError:
+                active.can_request_focus = True
     except Exception:
         pass
 

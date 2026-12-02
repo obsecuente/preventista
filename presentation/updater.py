@@ -20,7 +20,7 @@ from presentation.helpers import (
     show_snack,
 )
 
-APP_VERSION = "2.0.5"
+APP_VERSION = "2.1.0"
 GITHUB_OWNER = "obsecuente"
 GITHUB_REPO = "preventista"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"

@@ -1,8 +1,45 @@
-from typing import List, Optional
+from typing import List, Optional, Tuple
 import datetime
-from domain.models import Cliente, VentaDiaria, MovimientoCC, ResumenDia, CierreSemanal
+import re
+from domain.models import Cliente, VentaDiaria, MovimientoCC, ResumenDia, CierreSemanal, CierreMensual
 from domain.calculations import calcular_ganancia_neta, calcular_neto_sin_iva
+from domain.route_optimizer import parse_coords_from_text
 from data.database import get_connection, create_auto_backup, _norm_text
+
+
+def _digits_only(s: str) -> str:
+    return re.sub(r"\D", "", s or "")
+
+
+def _es_codigo_espejo(cod_a: str, cod_b: str) -> bool:
+    """Detecta códigos espejo de sucursal: ej. 44664338 vs 4338 o 43372871 vs 2871."""
+    da, db = _digits_only(cod_a), _digits_only(cod_b)
+    if not da or not db or da == db:
+        return False
+    long_c, short_c = (da, db) if len(da) >= len(db) else (db, da)
+    return len(long_c) >= 7 and 3 <= len(short_c) <= 6 and long_c.endswith(short_c)
+
+
+def _split_sucursal_suffix(name: str) -> Tuple[str, Optional[str]]:
+    norm = _norm_text(name or "")
+    if not norm:
+        return "", None
+    m = re.match(r"^(.*?)\s+(?:#|n[°ºo.]?|suc(?:ursal)?\s*)?(\d{1,2})$", norm)
+    if m and len(m.group(1).strip()) >= 4:
+        return m.group(1).strip(), m.group(2)
+    return norm, None
+
+
+def _son_distinta_sucursal_por_nombre(name_a: str, name_b: str) -> bool:
+    base_a, suf_a = _split_sucursal_suffix(name_a)
+    base_b, suf_b = _split_sucursal_suffix(name_b)
+    if not base_a or not base_b:
+        return False
+    if suf_a == suf_b:
+        return False
+    if suf_a is None and suf_b is None:
+        return False
+    return base_a == base_b or (len(base_a) >= 6 and len(base_b) >= 6 and (base_a in base_b or base_b in base_a))
 
 
 class ClientRepository:
@@ -48,6 +85,11 @@ class ClientRepository:
             es_fuera_de_ruta=int(d.get("es_fuera_de_ruta") or 0),
             dia_origen=d.get("dia_origen") or "",
             cliente_maestro_id=d.get("cliente_maestro_id"),
+            cliente_padre_id=d.get("cliente_padre_id"),
+            cuit=d.get("cuit") or "",
+            latitud=float(d["latitud"]) if d.get("latitud") is not None else None,
+            longitud=float(d["longitud"]) if d.get("longitud") is not None else None,
+            mapa_url=d.get("mapa_url") or "",
         )
 
     def get_cliente_by_id(self, cliente_id: int) -> Optional[Cliente]:
@@ -165,6 +207,10 @@ class ClientRepository:
 
         cliente.ultima_modificacion = self._now_str()
         cliente.sincronizado = 0
+        if cliente.latitud is None or cliente.longitud is None:
+            coords = parse_coords_from_text(cliente.mapa_url or "") or parse_coords_from_text(cliente.ubicacion or "")
+            if coords:
+                cliente.latitud, cliente.longitud = coords
 
         cursor.execute('''
             INSERT INTO clientes (
@@ -173,8 +219,9 @@ class ClientRepository:
                 saldo_deudor, estado_visita, importe_venta, sort_position,
                 sincronizado, ultima_modificacion, telefono, notas,
                 motivo_no_compra, monto_contado_hoy, monto_fiado_hoy,
-                es_fuera_de_ruta, dia_origen, cliente_maestro_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                es_fuera_de_ruta, dia_origen, cliente_maestro_id,
+                cliente_padre_id, cuit, latitud, longitud, mapa_url
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             cliente.dia_semana,
             cliente.codigo_cliente or "",
@@ -198,6 +245,11 @@ class ClientRepository:
             int(cliente.es_fuera_de_ruta or 0),
             cliente.dia_origen or "",
             cliente.cliente_maestro_id,
+            cliente.cliente_padre_id,
+            cliente.cuit or "",
+            cliente.latitud,
+            cliente.longitud,
+            cliente.mapa_url or "",
         ))
 
         conn.commit()
@@ -206,20 +258,37 @@ class ClientRepository:
         self._backup_if_prod()
         return last_id
 
+    def _es_otra_sucursal_de(self, datos_pdf: dict, c: Cliente) -> bool:
+        """Evita pisar una sucursal con otra distinta (ej. Junior 44664338 vs Junior 2 4338)."""
+        cod_pdf = _digits_only(datos_pdf.get("codigo_cliente") or "")
+        cod_c = _digits_only(c.codigo_cliente or "")
+        if _es_codigo_espejo(cod_pdf, cod_c):
+            return True
+        if len(cod_pdf) >= 4 and len(cod_c) >= 4 and cod_pdf != cod_c:
+            return True
+
+        cand_com = _norm_text(datos_pdf.get("nombre_comercio") or "")
+        cand_raw = _norm_text(datos_pdf.get("nombre_raw") or "")
+        for cand in (cand_com, cand_raw):
+            if cand and _son_distinta_sucursal_por_nombre(cand, c.nombre_comercio or ""):
+                return True
+        return False
+
     def buscar_cliente_desde_pdf(
         self,
         datos_pdf: dict,
         dia_preferido: Optional[str] = None,
     ) -> Optional[Cliente]:
-        """Busca un cliente existente por código, nombre de comercio o titular leído de un PDF."""
+        """Busca un cliente existente por código, nombre de comercio o titular respetando sucursales."""
         maestros = self.get_clientes_maestros()
         if dia_preferido:
             maestros.sort(key=lambda c: 0 if c.dia_semana == dia_preferido else 1)
 
-        codigo_pdf = (datos_pdf.get("codigo_cliente") or "").strip()
+        codigo_pdf = _digits_only(datos_pdf.get("codigo_cliente") or "") or (datos_pdf.get("codigo_cliente") or "").strip()
         if len(codigo_pdf) >= 4:
             for c in maestros:
-                if (c.codigo_cliente or "").strip() == codigo_pdf:
+                cod_c = _digits_only(c.codigo_cliente or "") or (c.codigo_cliente or "").strip()
+                if cod_c == codigo_pdf:
                     return c
 
         candidatos_comercio = {
@@ -235,6 +304,8 @@ class ClientRepository:
 
         # 2. Coincidencia exacta donde AMBOS comercio y titular coinciden (desempata homónimos)
         for c in maestros:
+            if self._es_otra_sucursal_de(datos_pdf, c):
+                continue
             nc = _norm_text(c.nombre_comercio or "")
             nn = _norm_text(c.nombre_cliente or "")
             if nc and nn and nc in candidatos_comercio and nn in candidatos_titular:
@@ -242,6 +313,8 @@ class ClientRepository:
 
         # 3. Coincidencia exacta de comercio + titular con palabras coincidentes
         for c in maestros:
+            if self._es_otra_sucursal_de(datos_pdf, c):
+                continue
             nc = _norm_text(c.nombre_comercio or "")
             nn = _norm_text(c.nombre_cliente or "")
             if nc and nc in candidatos_comercio and nn:
@@ -251,16 +324,22 @@ class ClientRepository:
 
         # 4. Coincidencia exacta por comercio o por titular completo (2+ palabras)
         for c in maestros:
+            if self._es_otra_sucursal_de(datos_pdf, c):
+                continue
             nc = _norm_text(c.nombre_comercio or "")
             if nc and nc in candidatos_comercio:
                 return c
         for c in maestros:
+            if self._es_otra_sucursal_de(datos_pdf, c):
+                continue
             nn = _norm_text(c.nombre_cliente or "")
             if nn and len(nn.split()) >= 2 and nn in candidatos_titular:
                 return c
 
         # 5. Coincidencia parcial segura (contención)
         for c in maestros:
+            if self._es_otra_sucursal_de(datos_pdf, c):
+                continue
             nc = _norm_text(c.nombre_comercio or "")
             nn = _norm_text(c.nombre_cliente or "")
             if nc and len(nc) >= 5:
@@ -278,50 +357,188 @@ class ClientRepository:
 
         return None
 
+    def buscar_sucursal_padre_desde_pdf(self, datos_pdf: dict) -> Optional[Cliente]:
+        """Si un PDF corresponde a una sucursal nueva/espejo, retorna el cliente matriz."""
+        maestros = self.get_clientes_maestros()
+        cod_pdf = _digits_only(datos_pdf.get("codigo_cliente") or "")
+        tit_pdf = _norm_text(datos_pdf.get("nombre_cliente") or "")
+        com_pdf = _norm_text(datos_pdf.get("nombre_comercio") or "")
+
+        by_id = {c.id: c for c in maestros}
+
+        def _root(cli: Cliente) -> Cliente:
+            if cli.cliente_padre_id and cli.cliente_padre_id in by_id:
+                return by_id[cli.cliente_padre_id]
+            return cli
+
+        # 1. Por código espejo (44664338 vs 4338 o 43372871 vs 2871)
+        if len(cod_pdf) >= 3:
+            for c in maestros:
+                if _es_codigo_espejo(cod_pdf, c.codigo_cliente or ""):
+                    return _root(c)
+
+        # 2. Por mismo titular y distinta sucursal/código/dirección
+        if tit_pdf and len(tit_pdf.split()) >= 2:
+            tit_words = [w for w in tit_pdf.split() if len(w) >= 3]
+            for c in maestros:
+                nn_c = _norm_text(c.nombre_cliente or "")
+                if nn_c and (nn_c == tit_pdf or (len(tit_words) >= 2 and all(w in nn_c for w in tit_words[:2]))):
+                    return _root(c)
+
+        # 3. Por nombre base compartido con distinto sufijo (Junior vs Junior 2)
+        if com_pdf:
+            for c in maestros:
+                if _son_distinta_sucursal_por_nombre(com_pdf, c.nombre_comercio or ""):
+                    return _root(c)
+
+        return None
+
+    def get_sucursales_grupo(self, cliente_id: int) -> List[Cliente]:
+        """Retorna todas las sucursales vinculadas (matriz + espejos) de un mismo dueño."""
+        conn = self._conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, cliente_maestro_id, cliente_padre_id FROM clientes WHERE id = ?", (cliente_id,))
+        ref = cursor.fetchone()
+        if not ref:
+            conn.close()
+            return []
+        maestro_id = ref["cliente_maestro_id"] or ref["id"]
+        if maestro_id != cliente_id:
+            cursor.execute("SELECT id, cliente_padre_id FROM clientes WHERE id = ?", (maestro_id,))
+            mref = cursor.fetchone()
+            root_id = (mref["cliente_padre_id"] or mref["id"]) if mref else maestro_id
+        else:
+            root_id = ref["cliente_padre_id"] or ref["id"]
+
+        cursor.execute(
+            "SELECT * FROM clientes WHERE COALESCE(es_fuera_de_ruta, 0) = 0 AND (id = ? OR cliente_padre_id = ?) ORDER BY id ASC",
+            (root_id, root_id),
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return [self._row_to_cliente(r) for r in rows]
+
     def completar_metadata_si_vacia(self, cliente_id: int, codigo: str = "", ubicacion: str = ""):
+        return self.actualizar_metadata_desde_pdf(
+            cliente_id=cliente_id,
+            codigo=codigo,
+            direccion=ubicacion,
+        )
+
+    def actualizar_metadata_desde_pdf(
+        self,
+        cliente_id: int,
+        codigo: str = "",
+        direccion: str = "",
+        direccion_completa: str = "",
+        cuit: str = "",
+        telefono: str = "",
+        cliente_padre_id: Optional[int] = None,
+    ):
         """
-        Guarda siempre el código real del PDF (>= 4 caracteres) para garantizar
-        coincidencias exactas futuras, y completa la dirección si está vacía.
+        Actualiza inteligentemente código real de Sistemas Ceibo, CUIT, dirección completa
+        y teléfono desde el PDF sin destruir datos manuales ni coordenadas GPS fijadas.
         """
         conn = self._conn()
         cursor = conn.cursor()
-        cursor.execute("SELECT codigo_cliente, ubicacion FROM clientes WHERE id = ?", (cliente_id,))
+        cursor.execute(
+            "SELECT codigo_cliente, ubicacion, cuit, telefono, cliente_padre_id, mapa_url, latitud, longitud FROM clientes WHERE id = ?",
+            (cliente_id,),
+        )
         row = cursor.fetchone()
         if not row:
             conn.close()
             return
+
         cur_cod = (row["codigo_cliente"] or "").strip()
         cur_ubi = (row["ubicacion"] or "").strip()
-        cod_clean = (codigo or "").strip()
-        ubi_clean = (ubicacion or "").strip()
+        cur_cuit = (row["cuit"] or "").strip()
+        cur_tel = (row["telefono"] or "").strip()
+        cur_padre = row["cliente_padre_id"]
+        cur_lat = row["latitud"]
+        cur_lon = row["longitud"]
+        cur_mapa = (row["mapa_url"] or "").strip()
 
-        if len(cod_clean) >= 4:
+        cod_clean = (codigo or "").strip()
+        dir_pref = (direccion_completa or direccion or "").strip()
+        cuit_clean = (cuit or "").strip()
+        tel_clean = (telefono or "").strip()
+
+        new_cod = cur_cod
+        if len(_digits_only(cod_clean)) >= 4 and len(_digits_only(cur_cod)) < 4:
             new_cod = cod_clean
         elif not cur_cod and cod_clean:
             new_cod = cod_clean
-        else:
-            new_cod = row["codigo_cliente"]
 
-        new_ubi = ubi_clean if not cur_ubi and ubi_clean else row["ubicacion"]
-        if new_cod != row["codigo_cliente"] or new_ubi != row["ubicacion"]:
+        new_ubi = cur_ubi
+        new_lat, new_lon = cur_lat, cur_lon
+        if dir_pref:
+            if not cur_ubi:
+                new_ubi = dir_pref
+            elif parse_coords_from_text(cur_ubi) is None:
+                if _norm_text(cur_ubi) in _norm_text(dir_pref) and len(dir_pref) > len(cur_ubi):
+                    new_ubi = dir_pref
+                elif _norm_text(direccion or dir_pref) != _norm_text(cur_ubi.split(",")[0]):
+                    new_ubi = dir_pref
+                    if not cur_mapa:
+                        new_lat, new_lon = None, None
+
+        new_cuit = cuit_clean if cuit_clean and not cur_cuit else cur_cuit
+        new_tel = tel_clean if tel_clean and not cur_tel else cur_tel
+        new_padre = (
+            cliente_padre_id
+            if (cur_padre is None and cliente_padre_id is not None and cliente_padre_id != cliente_id)
+            else cur_padre
+        )
+
+        if (
+            new_cod != cur_cod
+            or new_ubi != cur_ubi
+            or new_cuit != cur_cuit
+            or new_tel != cur_tel
+            or new_padre != cur_padre
+            or new_lat != cur_lat
+            or new_lon != cur_lon
+        ):
             cursor.execute(
-                "UPDATE clientes SET codigo_cliente = ?, ubicacion = ?, ultima_modificacion = ? WHERE id = ?",
-                (new_cod, new_ubi, self._now_str(), cliente_id)
+                '''
+                UPDATE clientes
+                SET codigo_cliente = ?, ubicacion = ?, cuit = ?, telefono = ?,
+                    cliente_padre_id = ?, latitud = ?, longitud = ?, ultima_modificacion = ?
+                WHERE id = ?
+                ''',
+                (new_cod, new_ubi, new_cuit, new_tel, new_padre, new_lat, new_lon, self._now_str(), cliente_id),
             )
             conn.commit()
         conn.close()
 
-    def reordenar_cliente(self, id_cliente: int, nueva_posicion: float):
+    def guardar_coordenadas_cliente(self, cliente_id: int, latitud: float, longitud: float):
         conn = self._conn()
         cursor = conn.cursor()
-        cursor.execute('''
-            UPDATE clientes
-            SET sort_position = ?, sincronizado = 0, ultima_modificacion = ?
-            WHERE id = ?
-        ''', (nueva_posicion, self._now_str(), id_cliente))
+        cursor.execute(
+            "UPDATE clientes SET latitud = ?, longitud = ? WHERE id = ?",
+            (float(latitud), float(longitud), cliente_id),
+        )
+        conn.commit()
+        conn.close()
+
+    def reordenar_clientes_lote(self, pares_posicion_id: List[Tuple[float, int]]):
+        """Reordena múltiples clientes en una sola transacción SQLite y backup diferido."""
+        if not pares_posicion_id:
+            return
+        now_str = self._now_str()
+        conn = self._conn()
+        cursor = conn.cursor()
+        cursor.executemany(
+            "UPDATE clientes SET sort_position = ?, sincronizado = 0, ultima_modificacion = ? WHERE id = ?",
+            [(float(pos), now_str, cid) for pos, cid in pares_posicion_id],
+        )
         conn.commit()
         conn.close()
         self._backup_if_prod()
+
+    def reordenar_cliente(self, id_cliente: int, nueva_posicion: float):
+        self.reordenar_clientes_lote([(nueva_posicion, id_cliente)])
 
     def _sync_saldo_cliente(
         self,
@@ -604,7 +821,8 @@ class ClientRepository:
         self,
         cliente_id: int,
         motivo: str = "Otro",
-        fecha_override: Optional[str] = None
+        fecha_override: Optional[str] = None,
+        numero_pedido: str = "",
     ) -> Optional[Cliente]:
         conn = self._conn()
         cursor = conn.cursor()
@@ -660,7 +878,8 @@ class ClientRepository:
             monto_contado=0.0,
             monto_fiado=0.0,
             comision_neta=0.0,
-            now_str=now_str
+            now_str=now_str,
+            numero_pedido=numero_pedido,
         )
 
         conn.commit()
@@ -669,6 +888,64 @@ class ClientRepository:
         conn.close()
         self._backup_if_prod()
         return updated
+
+    def registrar_no_compra_fuera_de_ruta(
+        self,
+        cliente_origen_id: int,
+        dia_destino: str,
+        motivo: str = "Visita s/compra",
+        fecha_override: Optional[str] = None,
+        numero_pedido: str = "",
+    ) -> Optional[Cliente]:
+        """Marca una VISITA sin compra para un cliente de otro día dentro de dia_destino."""
+        origen = self.get_cliente_by_id(cliente_origen_id)
+        if not origen:
+            return None
+        if origen.dia_semana == dia_destino:
+            return self.registrar_no_compra(origen.id, motivo, fecha_override, numero_pedido=numero_pedido)
+
+        root_id = origen.cliente_maestro_id or origen.id
+        conn = self._conn()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM clientes WHERE dia_semana = ? AND (id = ? OR cliente_maestro_id = ?) LIMIT 1",
+            (dia_destino, root_id, root_id),
+        )
+        existing_row = cursor.fetchone()
+        conn.close()
+
+        if existing_row:
+            return self.registrar_no_compra(existing_row["id"], motivo, fecha_override, numero_pedido=numero_pedido)
+
+        nuevo = Cliente(
+            id=None,
+            dia_semana=dia_destino,
+            codigo_cliente=origen.codigo_cliente,
+            nombre_cliente=origen.nombre_cliente,
+            nombre_comercio=origen.nombre_comercio,
+            ubicacion=origen.ubicacion,
+            hora_apertura=origen.hora_apertura,
+            hora_cierre=origen.hora_cierre,
+            cuenta_corriente=origen.cuenta_corriente,
+            saldo_deudor=origen.saldo_deudor,
+            estado_visita="PENDIENTE",
+            importe_venta=0.0,
+            sort_position=0.0,
+            sincronizado=0,
+            ultima_modificacion="",
+            telefono=origen.telefono,
+            notas=origen.notas,
+            es_fuera_de_ruta=1,
+            dia_origen=origen.dia_semana,
+            cliente_maestro_id=root_id,
+            cliente_padre_id=origen.cliente_padre_id,
+            cuit=origen.cuit or "",
+            latitud=origen.latitud,
+            longitud=origen.longitud,
+            mapa_url=origen.mapa_url or "",
+        )
+        new_id = self.insertar_cliente(nuevo)
+        return self.registrar_no_compra(new_id, motivo, fecha_override, numero_pedido=numero_pedido)
 
     def registrar_pedido_fuera_de_ruta(
         self,
@@ -756,7 +1033,12 @@ class ClientRepository:
             notas=origen.notas,
             es_fuera_de_ruta=1,
             dia_origen=origen.dia_semana,
-            cliente_maestro_id=root_id
+            cliente_maestro_id=root_id,
+            cliente_padre_id=origen.cliente_padre_id,
+            cuit=origen.cuit or "",
+            latitud=origen.latitud,
+            longitud=origen.longitud,
+            mapa_url=origen.mapa_url or "",
         )
         new_id = self.insertar_cliente(nuevo)
         return self.registrar_visita_venta(
@@ -1151,12 +1433,17 @@ class ClientRepository:
         now_str = self._now_str()
         cliente.ultima_modificacion = now_str
         cliente.sincronizado = 0
+        if cliente.latitud is None or cliente.longitud is None:
+            coords = parse_coords_from_text(cliente.mapa_url or "") or parse_coords_from_text(cliente.ubicacion or "")
+            if coords:
+                cliente.latitud, cliente.longitud = coords
         cursor.execute('''
             UPDATE clientes
             SET dia_semana=?, codigo_cliente=?, nombre_cliente=?, nombre_comercio=?,
                 ubicacion=?, hora_apertura=?, hora_cierre=?, cuenta_corriente=?,
                 saldo_deudor=?, estado_visita=?, importe_venta=?, sort_position=?,
-                sincronizado=?, ultima_modificacion=?, telefono=?, notas=?
+                sincronizado=?, ultima_modificacion=?, telefono=?, notas=?,
+                cliente_padre_id=?, cuit=?, latitud=?, longitud=?, mapa_url=?
             WHERE id=?
         ''', (
             cliente.dia_semana,
@@ -1175,6 +1462,11 @@ class ClientRepository:
             cliente.ultima_modificacion,
             cliente.telefono or "",
             cliente.notas or "",
+            cliente.cliente_padre_id,
+            cliente.cuit or "",
+            cliente.latitud,
+            cliente.longitud,
+            cliente.mapa_url or "",
             cliente.id
         ))
         self._sync_saldo_cliente(
@@ -1536,6 +1828,152 @@ class ClientRepository:
                 sincronizado = 0,
                 ultima_modificacion = ?
         ''', (now_str,))
+        conn.commit()
+        conn.close()
+        self._backup_if_prod()
+
+    def cerrar_mes(
+        self,
+        periodo: str,
+        semana_ids: List[int],
+        incluir_ruta_actual: bool = False,
+        porcentaje_comision: float = 5.0,
+        ajuste_facturado_real: float = 0.0,
+    ) -> CierreMensual:
+        """
+        Cierra un ciclo mensual archivando las semanas seleccionadas (de tipo 'SEMANA' a
+        'SEMANA_ARCHIVADA') para separar cleanly cada mes (ej. Noviembre vs Diciembre).
+        """
+        conn = self._conn()
+        cursor = conn.cursor()
+        now_str = self._now_str()
+        today = self._today_str()
+
+        sum_semanas = 0.0
+        cant_semanas = 0
+        etiquetas_semanas = []
+
+        clean_ids = [int(i) for i in (semana_ids or []) if i is not None]
+        if clean_ids:
+            placeholders = ", ".join(["?"] * len(clean_ids))
+            cursor.execute(
+                f"SELECT * FROM cierres_historicos WHERE tipo='SEMANA' AND id IN ({placeholders}) ORDER BY id ASC",
+                clean_ids,
+            )
+            sel_rows = cursor.fetchall()
+            for r in sel_rows:
+                sum_semanas += float(r["total_bruto"] or 0.0)
+                cant_semanas += 1
+                raw_f = r["fecha"] or ""
+                if " | " in raw_f:
+                    etiquetas_semanas.append(raw_f.split(" | ", 1)[1].strip())
+                else:
+                    etiquetas_semanas.append(raw_f[:10] or f"Semana #{r['id']}")
+
+            cursor.execute(
+                f"UPDATE cierres_historicos SET tipo='SEMANA_ARCHIVADA' WHERE tipo='SEMANA' AND id IN ({placeholders})",
+                clean_ids,
+            )
+
+        sum_ruta = 0.0
+        if incluir_ruta_actual:
+            cursor.execute("SELECT * FROM clientes WHERE estado_visita = 'COMPRO' AND importe_venta > 0")
+            activos = cursor.fetchall()
+            for row in activos:
+                imp = float(row["importe_venta"] or 0.0)
+                sum_ruta += imp
+                cursor.execute(
+                    "SELECT id FROM ventas_diarias WHERE cliente_id = ? AND dia_semana = ? AND fecha >= date('now', '-7 days')",
+                    (row["id"], row["dia_semana"]),
+                )
+                if not cursor.fetchone():
+                    cont = float(row["monto_contado_hoy"] or imp)
+                    fiad = float(row["monto_fiado_hoy"] or 0.0)
+                    self._upsert_venta_diaria(
+                        cursor,
+                        fecha=today,
+                        row_cliente=row,
+                        estado_visita="COMPRO",
+                        motivo_no_compra="",
+                        importe_total=imp,
+                        monto_contado=cont,
+                        monto_fiado=fiad,
+                        comision_neta=calcular_ganancia_neta(imp, porcentaje_comision),
+                        now_str=now_str,
+                    )
+            if sum_ruta > 0:
+                cant_semanas += 1
+                etiquetas_semanas.append("Semana en curso")
+            cursor.execute("DELETE FROM clientes WHERE COALESCE(es_fuera_de_ruta, 0) = 1")
+            cursor.execute('''
+                UPDATE clientes
+                SET estado_visita = 'PENDIENTE',
+                    importe_venta = 0.0,
+                    monto_contado_hoy = 0.0,
+                    monto_fiado_hoy = 0.0,
+                    motivo_no_compra = '',
+                    sincronizado = 0,
+                    ultima_modificacion = ?
+            ''', (now_str,))
+
+        total_preventa = round(sum_semanas + sum_ruta, 2)
+        total_bruto_est = round(max(0.0, total_preventa + float(ajuste_facturado_real or 0.0)), 2)
+        total_neto_est = calcular_ganancia_neta(total_bruto_est, porcentaje_comision)
+        total_sin_iva = calcular_neto_sin_iva(total_bruto_est)
+        periodo_clean = (periodo or "").strip() or f"Mes cerrado {today[:7]}"
+        detalle_str = " · ".join(etiquetas_semanas) if etiquetas_semanas else "Cierre mensual"
+
+        cursor.execute('''
+            INSERT INTO cierres_historicos (
+                fecha, tipo, total_bruto, total_neto, etiqueta, total_preventa, cantidad_semanas, detalle
+            ) VALUES (?, 'MES', ?, ?, ?, ?, ?, ?)
+        ''', (today, total_bruto_est, total_neto_est, periodo_clean, total_preventa, cant_semanas, detalle_str))
+        new_id = cursor.lastrowid
+        conn.commit()
+        conn.close()
+        self._backup_if_prod()
+
+        return CierreMensual(
+            id=new_id,
+            fecha_cierre=today,
+            periodo=periodo_clean,
+            cantidad_semanas=cant_semanas,
+            total_preventa=total_preventa,
+            total_bruto=total_bruto_est,
+            total_sin_iva=total_sin_iva,
+            total_neto=total_neto_est,
+            detalle=detalle_str,
+        )
+
+    def get_cierres_mensuales(self) -> List[CierreMensual]:
+        conn = self._conn()
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM cierres_historicos WHERE tipo='MES' ORDER BY id DESC")
+        rows = cursor.fetchall()
+        conn.close()
+        resultado: List[CierreMensual] = []
+        for r in rows:
+            bruto = float(r["total_bruto"] or 0.0)
+            prev = float(r["total_preventa"] or bruto)
+            resultado.append(
+                CierreMensual(
+                    id=r["id"],
+                    fecha_cierre=(r["fecha"] or "")[:10],
+                    periodo=(r["etiqueta"] or "").strip() or f"Mes {(r['fecha'] or '')[:7]}",
+                    cantidad_semanas=int(r["cantidad_semanas"] or 0),
+                    total_preventa=prev,
+                    total_bruto=bruto,
+                    total_sin_iva=calcular_neto_sin_iva(bruto),
+                    total_neto=float(r["total_neto"] or 0.0),
+                    detalle=r["detalle"] or "",
+                )
+            )
+        return resultado
+
+    def eliminar_cierre_mensual(self, mes_id: int):
+        conn = self._conn()
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM cierres_historicos WHERE id = ? AND tipo='MES'", (mes_id,))
         conn.commit()
         conn.close()
         self._backup_if_prod()

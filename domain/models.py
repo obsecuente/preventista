@@ -26,6 +26,11 @@ class Cliente:
     es_fuera_de_ruta: int = 0
     dia_origen: Optional[str] = ""
     cliente_maestro_id: Optional[int] = None
+    cliente_padre_id: Optional[int] = None
+    cuit: Optional[str] = ""
+    latitud: Optional[float] = None
+    longitud: Optional[float] = None
+    mapa_url: Optional[str] = ""
 
 
 @dataclass
@@ -82,3 +87,16 @@ class CierreSemanal:
     total_bruto: float
     total_sin_iva: float
     total_neto: float
+
+
+@dataclass
+class CierreMensual:
+    id: Optional[int]
+    fecha_cierre: str
+    periodo: str
+    cantidad_semanas: int
+    total_preventa: float
+    total_bruto: float
+    total_sin_iva: float
+    total_neto: float
+    detalle: str = ""

@@ -3,6 +3,7 @@ import os
 import datetime
 import shutil
 import json
+import threading
 import unicodedata
 from typing import Dict, Any
 
@@ -49,15 +50,57 @@ def get_db_path():
     return os.path.join(base_dir, "preventa.db")
 
 
-def create_auto_backup():
-    """Crea una copia de respaldo automática en el almacenamiento permanente."""
-    try:
-        db_path = get_db_path()
-        if os.path.exists(db_path):
+_backup_lock = threading.Lock()
+_backup_timer: threading.Timer = None
+
+
+def _do_sqlite_backup():
+    """Ejecuta respaldo atómico compatible con WAL usando sqlite3.backup en hilo secundario."""
+    with _backup_lock:
+        try:
+            db_path = get_db_path()
+            if not os.path.exists(db_path):
+                return
             backup_path = db_path + ".backup"
-            shutil.copy2(db_path, backup_path)
-    except Exception:
-        pass
+            tmp_path = backup_path + ".tmp"
+            src = sqlite3.connect(db_path, timeout=15.0)
+            dst = sqlite3.connect(tmp_path, timeout=15.0)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            os.replace(tmp_path, backup_path)
+        except Exception:
+            pass
+
+
+def create_auto_backup():
+    """Programa una copia de respaldo automática en segundo plano sin trabar la UI."""
+    global _backup_timer
+    with _backup_lock:
+        try:
+            if _backup_timer is not None:
+                _backup_timer.cancel()
+            t = threading.Timer(1.5, _do_sqlite_backup)
+            t.daemon = True
+            _backup_timer = t
+            t.start()
+        except Exception:
+            pass
+
+
+def flush_auto_backup():
+    """Cancela el timer pendiente y ejecuta el respaldo inmediatamente (ej. antes de exportar)."""
+    global _backup_timer
+    with _backup_lock:
+        if _backup_timer is not None:
+            try:
+                _backup_timer.cancel()
+            except Exception:
+                pass
+            _backup_timer = None
+    _do_sqlite_backup()
 
 
 DB_NAME = get_db_path()
@@ -282,10 +325,15 @@ def _sync_missing_initial_clients(cursor):
 
 
 def get_connection(db_path: str = None):
-    """Retorna una conexión a SQLite utilizando la ruta permanente."""
+    """Retorna una conexión a SQLite utilizando WAL y la ruta permanente."""
     path = db_path or get_db_path()
     conn = sqlite3.connect(path, timeout=15.0)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except Exception:
+        pass
     return conn
 
 
@@ -307,6 +355,11 @@ def _run_migrations(cursor):
         "es_fuera_de_ruta": "INTEGER DEFAULT 0",
         "dia_origen": "TEXT DEFAULT ''",
         "cliente_maestro_id": "INTEGER DEFAULT NULL",
+        "cliente_padre_id": "INTEGER DEFAULT NULL",
+        "cuit": "TEXT DEFAULT ''",
+        "latitud": "REAL DEFAULT NULL",
+        "longitud": "REAL DEFAULT NULL",
+        "mapa_url": "TEXT DEFAULT ''",
     })
 
 
@@ -399,9 +452,19 @@ def init_db(db_path: str = None):
             fecha TEXT,
             tipo TEXT,
             total_bruto REAL,
-            total_neto REAL
+            total_neto REAL,
+            etiqueta TEXT DEFAULT '',
+            total_preventa REAL DEFAULT 0.0,
+            cantidad_semanas INTEGER DEFAULT 0,
+            detalle TEXT DEFAULT ''
         )
     ''')
+    _ensure_columns(cursor, "cierres_historicos", {
+        "etiqueta": "TEXT DEFAULT ''",
+        "total_preventa": "REAL DEFAULT 0.0",
+        "cantidad_semanas": "INTEGER DEFAULT 0",
+        "detalle": "TEXT DEFAULT ''",
+    })
 
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS configuraciones (

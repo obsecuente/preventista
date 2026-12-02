@@ -9,7 +9,6 @@ from presentation.helpers import (
     parse_monto,
     open_whatsapp,
     open_maps,
-    show_snack,
 )
 
 
@@ -44,6 +43,7 @@ class ClientCard(ft.Container):
         self.on_delete = on_delete
         self.on_reset_visita = on_reset_visita
         self.enable_drag = enable_drag
+        self._details_built = False
 
         self._build_ui()
 
@@ -92,34 +92,18 @@ class ClientCard(ft.Container):
             border_radius=6,
         )
 
-    def _build_ui(self):
+    def _ensure_details_built(self):
+        """Construcción diferida (Lazy) de inputs y acciones al expandir la tarjeta."""
+        if self._details_built:
+            return
+        self._details_built = True
         c = self.cliente
+        saldo = float(c.saldo_deudor or 0.0)
 
         def _track_focus(e):
             if self.page:
                 set_active_input(self.page, e.control)
 
-        # Badges informativos de cabecera
-        badges = []
-        if int(c.es_fuera_de_ruta or 0) == 1:
-            origen = c.dia_origen or "Otro día"
-            badges.append(
-                self._build_badge(f"Fuera de Ruta ({origen})", ft.Colors.INDIGO_100, ft.Colors.INDIGO_900)
-            )
-        if c.estado_visita == "COMPRO":
-            msg_venta = f"Compró {format_ars(c.importe_venta)}"
-            if (c.monto_fiado_hoy or 0.0) > 0:
-                msg_venta += f" (Fiado {format_ars(c.monto_fiado_hoy)})"
-            badges.append(self._build_badge(msg_venta, ft.Colors.GREEN_200, ft.Colors.GREEN_900))
-        elif c.estado_visita == "NO_COMPRO":
-            motivo = c.motivo_no_compra or "Sin motivo"
-            badges.append(self._build_badge(f"No compró: {motivo}", ft.Colors.RED_200, ft.Colors.RED_900))
-
-        saldo = float(c.saldo_deudor or 0.0)
-        if saldo > 0:
-            badges.append(self._build_badge(f"Deuda CC: {format_ars(saldo)}", ft.Colors.AMBER_200, ft.Colors.ORANGE_900))
-
-        # Determinar modalidad inicial en base al estado del día
         if c.estado_visita == "COMPRO":
             if (c.monto_fiado_hoy or 0.0) > 0 and (c.monto_contado_hoy or 0.0) > 0:
                 modalidad_inicial = "PARCIAL"
@@ -184,7 +168,6 @@ class ClientCard(ft.Container):
             ], wrap=True, spacing=4),
         )
 
-        # Banner de deuda y botón rápido de cobranza
         self.banner_deuda = ft.Container(
             visible=(saldo > 0 or bool(c.cuenta_corriente)),
             bgcolor=ft.Colors.AMBER_50 if saldo > 0 else ft.Colors.BLUE_GREY_50,
@@ -215,7 +198,6 @@ class ClientCard(ft.Container):
             ], vertical_alignment=ft.CrossAxisAlignment.CENTER),
         )
 
-        # Banner de notas fijas del vendedor
         has_notas = bool((c.notas or "").strip())
         self.banner_notas = ft.Container(
             visible=has_notas,
@@ -316,7 +298,6 @@ class ClientCard(ft.Container):
             ) if self.on_reset_visita else None,
         )
 
-        # Agregado Extra
         self.tf_extra = ft.TextField(
             label="Sumar monto extra ($)",
             keyboard_type=ft.KeyboardType.NUMBER,
@@ -361,7 +342,6 @@ class ClientCard(ft.Container):
             visible=(c.estado_visita == "COMPRO"),
         )
 
-        # Barra de acciones rápidas en la calle
         acciones_calle = ft.Row([
             ft.TextButton(
                 "WhatsApp",
@@ -373,7 +353,14 @@ class ClientCard(ft.Container):
                 "Mapa",
                 icon=ft.Icons.MAP,
                 icon_color=ft.Colors.BLUE_700,
-                on_click=lambda e: open_maps(self.page, c.ubicacion or "", c.nombre_comercio or ""),
+                on_click=lambda e: open_maps(
+                    self.page,
+                    c.ubicacion or "",
+                    c.nombre_comercio or "",
+                    latitud=c.latitud,
+                    longitud=c.longitud,
+                    mapa_url=c.mapa_url or "",
+                ),
             ),
             ft.TextButton(
                 "Editar",
@@ -388,25 +375,48 @@ class ClientCard(ft.Container):
             ),
         ], wrap=True, spacing=2)
 
-        self.details_container = ft.Column(
-            controls=[
-                ft.Divider(height=6),
-                self.banner_notas,
-                self.banner_deuda,
-                acciones_calle,
-                self.tf_importe,
-                ft.Text("Modalidad de Pago:", size=12, weight=ft.FontWeight.W_600, color=ft.Colors.GREY_800),
-                self.rg_modalidad,
-                self.tf_entregado,
-                self.txt_fiado_preview,
-                ft.Row([self.btn_compro, self.btn_no_compro], spacing=8),
-                self.btn_volver_pendiente,
-                self.row_extra,
-            ],
-            spacing=8,
-            visible=False,
-        )
+        self.details_container.controls = [
+            ft.Divider(height=6),
+            self.banner_notas,
+            self.banner_deuda,
+            acciones_calle,
+            self.tf_importe,
+            ft.Text("Modalidad de Pago:", size=12, weight=ft.FontWeight.W_600, color=ft.Colors.GREY_800),
+            self.rg_modalidad,
+            self.tf_entregado,
+            self.txt_fiado_preview,
+            ft.Row([self.btn_compro, self.btn_no_compro], spacing=8),
+            self.btn_volver_pendiente,
+            self.row_extra,
+        ]
 
+    def _build_ui(self):
+        c = self.cliente
+
+        badges = []
+        if int(c.es_fuera_de_ruta or 0) == 1:
+            origen = c.dia_origen or "Otro día"
+            badges.append(
+                self._build_badge(f"Fuera de Ruta ({origen})", ft.Colors.INDIGO_100, ft.Colors.INDIGO_900)
+            )
+        if c.cliente_padre_id:
+            badges.append(
+                self._build_badge("Sucursal", ft.Colors.TEAL_100, ft.Colors.TEAL_900)
+            )
+        if c.estado_visita == "COMPRO":
+            msg_venta = f"Compró {format_ars(c.importe_venta)}"
+            if (c.monto_fiado_hoy or 0.0) > 0:
+                msg_venta += f" (Fiado {format_ars(c.monto_fiado_hoy)})"
+            badges.append(self._build_badge(msg_venta, ft.Colors.GREEN_200, ft.Colors.GREEN_900))
+        elif c.estado_visita == "NO_COMPRO":
+            motivo = c.motivo_no_compra or "Sin motivo"
+            badges.append(self._build_badge(f"No compró: {motivo}", ft.Colors.RED_200, ft.Colors.RED_900))
+
+        saldo = float(c.saldo_deudor or 0.0)
+        if saldo > 0:
+            badges.append(self._build_badge(f"Deuda CC: {format_ars(saldo)}", ft.Colors.AMBER_200, ft.Colors.ORANGE_900))
+
+        self.details_container = ft.Column(spacing=8, visible=False)
         self.icon_expand = ft.Icon(ft.Icons.KEYBOARD_ARROW_DOWN)
 
         def toggle_details(e):
@@ -416,18 +426,25 @@ class ClientCard(ft.Container):
                         del ctrl._frozen
                     except Exception:
                         pass
+            if not self._details_built:
+                self._ensure_details_built()
             self.details_container.visible = not self.details_container.visible
             self.icon_expand.name = (
                 ft.Icons.KEYBOARD_ARROW_UP if self.details_container.visible else ft.Icons.KEYBOARD_ARROW_DOWN
             )
             self.safe_update()
-            # No abrir el teclado al expandir la tarjeta; solo limpiar focos si no estaba escribiendo un importe de esta tarjeta
+
             active = get_active_input(self.page)
+            card_inputs = (
+                getattr(self, "tf_importe", None),
+                getattr(self, "tf_extra", None),
+                getattr(self, "tf_entregado", None),
+            )
             if not self.details_container.visible:
-                if active in (self.tf_importe, self.tf_extra, self.tf_entregado):
+                if active in card_inputs and active is not None:
                     set_active_input(self.page, None)
             else:
-                if active not in (self.tf_importe, self.tf_extra, self.tf_entregado):
+                if active not in card_inputs:
                     set_active_input(self.page, None)
 
         leading_icon = ft.Icons.STORE

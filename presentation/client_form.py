@@ -1,5 +1,6 @@
 import flet as ft
 from domain.models import Cliente
+from domain.route_optimizer import parse_coords_from_text
 from data.client_repository import ClientRepository
 from presentation.helpers import set_active_input, DIAS_SEMANA, show_snack, format_num_input, parse_monto
 
@@ -55,8 +56,18 @@ def show_client_form(
         on_focus=_track,
         dense=True
     )
-    tf_codigo = ft.TextField(label="Código Cliente", value=_val("codigo", cliente.codigo_cliente or ""), on_focus=_track, dense=True)
-    tf_ubicacion = ft.TextField(label="Dirección / Ubicación", value=_val("ubicacion", cliente.ubicacion or ""), prefix_icon=ft.Icons.LOCATION_ON, on_focus=_track, dense=True)
+    tf_codigo = ft.TextField(label="Código Cliente", value=_val("codigo", cliente.codigo_cliente or ""), expand=True, on_focus=_track, dense=True)
+    tf_cuit = ft.TextField(label="CUIT / Condición", value=_val("cuit", cliente.cuit or ""), expand=True, on_focus=_track, dense=True)
+    tf_ubicacion = ft.TextField(label="Dirección / Localidad", value=_val("ubicacion", cliente.ubicacion or ""), prefix_icon=ft.Icons.LOCATION_ON, on_focus=_track, dense=True)
+    coords_str = f"{cliente.latitud},{cliente.longitud}" if (cliente.latitud is not None and cliente.longitud is not None) else ""
+    tf_mapa_url = ft.TextField(
+        label="Link Mapa WhatsApp o GPS (lat, lon)",
+        value=_val("mapa_url", cliente.mapa_url or coords_str),
+        hint_text="Pegá el link de ubicación o lat, lon",
+        prefix_icon=ft.Icons.MY_LOCATION if hasattr(ft.Icons, "MY_LOCATION") else ft.Icons.LOCATION_SEARCHING,
+        on_focus=_track,
+        dense=True,
+    )
 
     tf_apertura = ft.TextField(label="Apertura", value=_val("apertura", cliente.hora_apertura or ""), hint_text="08:00", expand=True, on_focus=_track, dense=True)
     tf_cierre = ft.TextField(label="Cierre", value=_val("cierre", cliente.hora_cierre or ""), hint_text="20:00", expand=True, on_focus=_track, dense=True)
@@ -112,7 +123,9 @@ def show_client_form(
             "nombre": tf_nombre.value or "",
             "telefono": tf_telefono.value or "",
             "codigo": tf_codigo.value or "",
+            "cuit": tf_cuit.value or "",
             "ubicacion": tf_ubicacion.value or "",
+            "mapa_url": tf_mapa_url.value or "",
             "apertura": tf_apertura.value or "",
             "cierre": tf_cierre.value or "",
             "notas": tf_notas.value or "",
@@ -122,14 +135,14 @@ def show_client_form(
         })
 
     if not is_editing:
-        for tf in (tf_comercio, tf_nombre, tf_telefono, tf_codigo, tf_ubicacion, tf_apertura, tf_cierre, tf_notas, tf_saldo):
+        for tf in (tf_comercio, tf_nombre, tf_telefono, tf_codigo, tf_cuit, tf_ubicacion, tf_mapa_url, tf_apertura, tf_cierre, tf_notas, tf_saldo):
             tf.on_change = _sync_draft
         dd_dia.on_select = _sync_draft
         sw_cc.on_change = _sync_draft
 
     def clear_draft(e):
         _NEW_CLIENT_DRAFT.clear()
-        for tf in (tf_comercio, tf_nombre, tf_telefono, tf_codigo, tf_ubicacion, tf_apertura, tf_cierre, tf_notas):
+        for tf in (tf_comercio, tf_nombre, tf_telefono, tf_codigo, tf_cuit, tf_ubicacion, tf_mapa_url, tf_apertura, tf_cierre, tf_notas):
             tf.value = ""
             tf.error = None
         tf_saldo.value = "0"
@@ -164,7 +177,15 @@ def show_client_form(
         cliente.nombre_cliente = (tf_nombre.value or "").strip()
         cliente.telefono = (tf_telefono.value or "").strip()
         cliente.codigo_cliente = (tf_codigo.value or "").strip()
+        cliente.cuit = (tf_cuit.value or "").strip()
         cliente.ubicacion = (tf_ubicacion.value or "").strip()
+        mapa_val = (tf_mapa_url.value or "").strip()
+        cliente.mapa_url = mapa_val if mapa_val.startswith("http") else (cliente.mapa_url or "")
+        coords = parse_coords_from_text(mapa_val) or parse_coords_from_text(cliente.ubicacion)
+        if coords:
+            cliente.latitud, cliente.longitud = coords
+        elif not mapa_val:
+            cliente.latitud, cliente.longitud = None, None
         cliente.hora_apertura = (tf_apertura.value or "").strip()
         cliente.hora_cierre = (tf_cierre.value or "").strip()
         cliente.notas = (tf_notas.value or "").strip()
@@ -204,8 +225,9 @@ def show_client_form(
                 tf_nombre,
                 tf_telefono,
                 tf_ubicacion,
+                tf_mapa_url,
                 ft.Row([tf_apertura, tf_cierre], spacing=8),
-                tf_codigo,
+                ft.Row([tf_codigo, tf_cuit], spacing=8),
                 dd_dia,
                 tf_notas,
                 ft.Divider(height=6),

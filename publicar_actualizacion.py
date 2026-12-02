@@ -23,7 +23,7 @@ import zipfile
 
 REPO_OWNER = "obsecuente"
 REPO_NAME = "preventista"
-DEFAULT_VERSION = "2.0.5"
+DEFAULT_VERSION = "2.1.0"
 KEYSTORE_REL = os.path.join(".github", "keystore", "preventista.jks")
 KEYSTORE_PASS = "preventista2026"
 KEY_ALIAS = "upload"
@@ -98,12 +98,32 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.inputmethod.InputMethodManager
 import io.flutter.embedding.android.FlutterActivity
 import java.io.File
 import java.io.FileOutputStream
 
 class MainActivity : FlutterActivity() {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val returnPollRunnable = object : Runnable {
+        override fun run() {
+            try {
+                val dataDir = File(applicationContext.filesDir, "data")
+                val retFlag = File(dataDir, ".return_to_sender")
+                if (retFlag.exists()) {
+                    try { retFlag.delete() } catch (_: Exception) {}
+                    try { File(dataDir, ".came_from_share").delete() } catch (_: Exception) {}
+                    moveTaskToBack(true)
+                    return
+                }
+            } catch (_: Exception) {
+            }
+            mainHandler.postDelayed(this, 220L)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handleIncomingIntent(intent)
@@ -113,6 +133,22 @@ class MainActivity : FlutterActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        mainHandler.removeCallbacks(returnPollRunnable)
+        mainHandler.postDelayed(returnPollRunnable, 220L)
+    }
+
+    override fun onPause() {
+        mainHandler.removeCallbacks(returnPollRunnable)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(returnPollRunnable)
+        super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -175,7 +211,12 @@ class MainActivity : FlutterActivity() {
 
         if (uris.isEmpty()) return
 
-        val sharedDir = File(applicationContext.filesDir, "data/shared_pdfs")
+        val dataDir = File(applicationContext.filesDir, "data")
+        if (!dataDir.exists()) dataDir.mkdirs()
+        try { File(dataDir, ".return_to_sender").delete() } catch (_: Exception) {}
+        try { File(dataDir, ".came_from_share").writeText("1") } catch (_: Exception) {}
+
+        val sharedDir = File(dataDir, "shared_pdfs")
         if (!sharedDir.exists()) sharedDir.mkdirs()
 
         val ts = System.currentTimeMillis()
@@ -264,10 +305,16 @@ def prepare_patched_template(root_dir: str) -> str:
     )
     with open(manifest_path, "r", encoding="utf-8") as f:
         manifest_txt = f.read()
+    manifest_changed = False
+    if 'android:launchMode="singleTop"' in manifest_txt:
+        manifest_txt = manifest_txt.replace('android:launchMode="singleTop"', 'android:launchMode="singleTask"', 1)
+        manifest_changed = True
     if "android.intent.action.SEND" not in manifest_txt:
         if "        </activity>" not in manifest_txt:
             raise RuntimeError("No se encontró </activity> en AndroidManifest.xml del template.")
         manifest_txt = manifest_txt.replace("        </activity>", PDF_INTENT_FILTERS, 1)
+        manifest_changed = True
+    if manifest_changed:
         with open(manifest_path, "w", encoding="utf-8") as f:
             f.write(manifest_txt)
 
@@ -378,6 +425,7 @@ def verify_apk_integrity(apk_path: str):
             required_app = (
                 "main.pyc",
                 "domain/pdf_parser.pyc",
+                "domain/route_optimizer.pyc",
                 "data/database.pyc",
                 "data/client_repository.pyc",
                 "presentation/day_view.pyc",
@@ -389,9 +437,27 @@ def verify_apk_integrity(apk_path: str):
             if missing_app:
                 raise RuntimeError(f"APK inválido: faltan módulos en assets/app.zip: {missing_app}")
 
+    root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(apk_path))))
+    built_manifest = os.path.join(root_dir, "build", "flutter", "android", "app", "src", "main", "AndroidManifest.xml")
+    if os.path.exists(built_manifest):
+        with open(built_manifest, "r", encoding="utf-8") as mf:
+            mtxt = mf.read()
+        if "singleTask" not in mtxt or "android.intent.action.SEND" not in mtxt:
+            raise RuntimeError("AndroidManifest.xml compilado no contiene singleTask o ACTION_SEND.")
+    kt_matches = glob.glob(
+        os.path.join(root_dir, "build", "flutter", "android", "app", "src", "main", "kotlin", "**", "MainActivity.kt"),
+        recursive=True,
+    )
+    if kt_matches:
+        with open(kt_matches[0], "r", encoding="utf-8") as kf:
+            ktxt = kf.read()
+        if "moveTaskToBack(true)" not in ktxt:
+            raise RuntimeError("MainActivity.kt compilado no contiene auto-retorno moveTaskToBack(true).")
+
     print(
         f"Verificación de integridad APK OK: sitepackages.zip ({len(sp_entries)} archivos: "
-        f"certifi, flet, pypdf, httpx, anyio) y app.zip ({len(app_entries)} archivos) completos."
+        f"certifi, flet, pypdf, httpx, anyio), app.zip ({len(app_entries)} archivos, route_optimizer OK), "
+        f"singleTask + moveTaskToBack verificados."
     )
 
 
