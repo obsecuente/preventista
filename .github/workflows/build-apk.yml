@@ -1,9 +1,7 @@
 name: Compilar APK Android
 
 on:
-  push:
-    branches: [ "main" ]
-  workflow_dispatch: # Permite correrlo manualmente
+  workflow_dispatch: # Solo ejecución manual; las releases firmadas se publican vía publicar_actualizacion.py
 
 permissions:
   contents: write
@@ -65,7 +63,7 @@ jobs:
           flet build apk --yes \
             --org com.brokicode \
             --product "App Preventa" \
-            --build-version 2.0.3 \
+            --build-version 2.1.1 \
             --build-number ${{ github.run_number }} \
             --android-signing-key-store "${{ steps.keystore.outputs.keystore_path }}" \
             --android-signing-key-store-password "${{ steps.keystore.outputs.store_pass }}" \

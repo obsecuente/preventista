@@ -71,10 +71,14 @@ def open_fuera_de_ruta_dialog(page: ft.Page, viewmodel, cliente_preseleccionado:
         autofocus=(cliente_preseleccionado is None),
         on_focus=lambda e: set_active_input(page, e.control),
     )
-    lv_clientes = ft.ListView(
-        height=170,
+    lv_clientes = ft.Column(
         spacing=4,
+        scroll=ft.ScrollMode.AUTO,
+    )
+    lv_clientes_box = ft.Container(
+        height=170,
         visible=(cliente_preseleccionado is None),
+        content=lv_clientes,
     )
 
     tf_importe = ft.TextField(
@@ -118,7 +122,7 @@ def open_fuera_de_ruta_dialog(page: ft.Page, viewmodel, cliente_preseleccionado:
         txt_seleccionado.value = f"{c.nombre_comercio} (Ruta habitual: {c.dia_semana})"
         txt_seleccionado.color = ft.Colors.INDIGO_900
         tf_search.visible = False
-        lv_clientes.visible = False
+        lv_clientes_box.visible = False
         btn_cambiar.visible = True
         page.update()
 
@@ -127,7 +131,7 @@ def open_fuera_de_ruta_dialog(page: ft.Page, viewmodel, cliente_preseleccionado:
         txt_seleccionado.value = "Elegí un cliente de la lista"
         txt_seleccionado.color = ft.Colors.GREY_600
         tf_search.visible = True
-        lv_clientes.visible = True
+        lv_clientes_box.visible = True
         btn_cambiar.visible = False
         render_otros(tf_search.value or "")
         page.update()
@@ -222,7 +226,7 @@ def open_fuera_de_ruta_dialog(page: ft.Page, viewmodel, cliente_preseleccionado:
                     ], vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 ),
                 tf_search,
-                lv_clientes,
+                lv_clientes_box,
                 ft.Divider(height=4),
                 tf_importe,
                 rg_modalidad,
@@ -500,7 +504,7 @@ def open_pdf_confirm_dialog(page: ft.Page, viewmodel, datos_pdf: dict, queue: li
         dense=True,
         on_focus=lambda e: set_active_input(page, e.control),
     )
-    lv_vinculo = ft.ListView(height=150, spacing=2)
+    lv_vinculo = ft.Column(spacing=2, scroll=ft.ScrollMode.AUTO)
     picker_box = ft.Container(
         visible=False,
         bgcolor=ft.Colors.GREY_50,
@@ -516,7 +520,7 @@ def open_pdf_confirm_dialog(page: ft.Page, viewmodel, datos_pdf: dict, queue: li
                 ),
             ]),
             tf_buscar_vinculo,
-            lv_vinculo,
+            ft.Container(height=150, content=lv_vinculo),
         ], tight=True, spacing=6),
     )
 
@@ -639,15 +643,19 @@ def open_pdf_confirm_dialog(page: ft.Page, viewmodel, datos_pdf: dict, queue: li
         entregado = 0.0
 
         if not es_visita:
-            try:
-                importe = parse_monto(tf_importe.value or "")
-            except ValueError:
-                tf_importe.error = "Importe inválido"
-                page.update()
-                return
-            tf_importe.error = None
+            raw_imp = (tf_importe.value or "").strip()
+            if (not raw_imp or raw_imp in ("0", "0.0", "0,00")) and float(datos_pdf.get("total_pedido") or 0.0) <= 0.01:
+                es_visita = True
+            else:
+                try:
+                    importe = parse_monto(raw_imp)
+                except ValueError:
+                    tf_importe.error = "Ingresá el importe o activá 'Es Visita ($0)'"
+                    page.update()
+                    return
+                tf_importe.error = None
 
-            if modalidad == "PARCIAL":
+            if not es_visita and modalidad == "PARCIAL":
                 try:
                     entregado = parse_monto(tf_entregado.value or "0", allow_zero=True)
                     if entregado < 0 or entregado >= importe:
@@ -942,13 +950,15 @@ def open_pdf_batch_dialog(page: ft.Page, viewmodel, pedidos_list: list, came_fro
         ], spacing=6),
         content=ft.Container(
             width=370,
-            height=420,
             content=ft.Column([
                 ft.Text(resumen_lote, size=12, weight=ft.FontWeight.W_600, color=ft.Colors.TEAL_900),
                 dd_dia_lote,
-                ft.ListView(controls=list_controls, expand=True, spacing=6),
+                ft.Container(
+                    height=290,
+                    content=ft.Column(controls=list_controls, spacing=6, scroll=ft.ScrollMode.AUTO),
+                ),
                 sw_auto_return,
-            ], spacing=8),
+            ], tight=True, spacing=8),
         ),
         actions=[
             ft.TextButton("Cancelar", on_click=cancelar_lote),
@@ -1159,7 +1169,7 @@ async def pick_and_import_pdf(page: ft.Page, viewmodel):
             file_type=ft.FilePickerFileType.CUSTOM,
             allowed_extensions=["pdf"],
             allow_multiple=True,
-            with_data=True,
+            with_data=False,
         )
         if not files:
             return
@@ -1168,12 +1178,12 @@ async def pick_and_import_pdf(page: ft.Page, viewmodel):
         errores = []
         for f in files:
             try:
-                raw_bytes = getattr(f, "bytes", None)
                 file_path = getattr(f, "path", None)
-                if raw_bytes:
-                    lista = parse_pedidos_pdf(pdf_bytes=raw_bytes)
-                elif file_path:
+                raw_bytes = getattr(f, "bytes", None)
+                if file_path and os.path.exists(file_path):
                     lista = parse_pedidos_pdf(pdf_path=file_path)
+                elif raw_bytes:
+                    lista = parse_pedidos_pdf(pdf_bytes=raw_bytes)
                 else:
                     raise ValueError("No se pudo acceder al archivo seleccionado.")
                 all_orders.extend(lista)
@@ -1187,6 +1197,8 @@ async def pick_and_import_pdf(page: ft.Page, viewmodel):
             open_pdf_confirm_dialog(page, viewmodel, all_orders[0], [], came_from_share=False)
         elif len(all_orders) >= 2:
             open_pdf_batch_dialog(page, viewmodel, all_orders, came_from_share=False)
+        elif not errores:
+            show_snack(page, "No se detectaron pedidos válidos dentro de los PDFs seleccionados.", is_error=True)
     except Exception as ex:
         show_snack(page, f"No se pudo abrir el selector de PDF: {ex}", is_error=True)
 
@@ -1238,12 +1250,18 @@ def check_shared_pdfs(page: ft.Page, viewmodel):
         if errores:
             show_snack(page, "No se pudo leer un PDF compartido: " + " | ".join(errores), is_error=True)
 
-        if len(all_orders) == 1:
-            open_pdf_confirm_dialog(page, viewmodel, all_orders[0], [], came_from_share=came_from_share)
-        elif len(all_orders) >= 2:
-            open_pdf_batch_dialog(page, viewmodel, all_orders, came_from_share=came_from_share)
-        elif came_from_share:
+        try:
+            if len(all_orders) == 1:
+                open_pdf_confirm_dialog(page, viewmodel, all_orders[0], [], came_from_share=came_from_share)
+            elif len(all_orders) >= 2:
+                open_pdf_batch_dialog(page, viewmodel, all_orders, came_from_share=came_from_share)
+            elif came_from_share:
+                clear_came_from_share_flag()
+                if not errores:
+                    show_snack(page, "No se encontraron pedidos legibles en los PDFs compartidos.", is_error=True)
+        except Exception as ex:
             clear_came_from_share_flag()
+            show_snack(page, f"Error al mostrar PDFs: {ex}", is_error=True)
     finally:
         page.data["pdf_inbox_busy"] = False
 

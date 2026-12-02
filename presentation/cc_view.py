@@ -169,7 +169,7 @@ def open_movimientos_dialog(page: ft.Page, viewmodel, cliente: Cliente):
         content=ft.Container(
             width=360,
             height=360,
-            content=ft.ListView(controls=items, spacing=6),
+            content=ft.Column(controls=items, spacing=6, scroll=ft.ScrollMode.AUTO),
         ),
         actions=[
             ft.TextButton("Cerrar", on_click=lambda e: (page.pop_dialog(), page.update()))
@@ -210,7 +210,7 @@ def build_cc_view(page: ft.Page, viewmodel):
 
     def open_cargar_deuda_existente(e):
         maestros = viewmodel.repository.get_clientes_maestros()
-        lv = ft.ListView(height=280, spacing=5)
+        lv = ft.Column(spacing=5, scroll=ft.ScrollMode.AUTO)
         tf_q = ft.TextField(
             label="Buscar cliente de tu padrón...",
             prefix_icon=ft.Icons.SEARCH,
@@ -244,7 +244,7 @@ def build_cc_view(page: ft.Page, viewmodel):
 
         dlg = ft.AlertDialog(
             title=ft.Text("Asignar / Ajustar Deuda a Cliente"),
-            content=ft.Column([tf_q, lv], width=340, tight=True),
+            content=ft.Column([tf_q, ft.Container(height=280, content=lv)], width=340, tight=True),
             actions=[ft.TextButton("Cancelar", on_click=lambda ev: (page.pop_dialog(), page.update()))],
         )
         page.show_dialog(dlg)

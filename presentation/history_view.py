@@ -143,7 +143,7 @@ def build_history_view(page: ft.Page, viewmodel):
         page.update()
 
     def open_detalle_dia(resumen: ResumenDia):
-        lv_items = ft.ListView(spacing=6, expand=True)
+        lv_items = ft.Column(spacing=6, scroll=ft.ScrollMode.AUTO)
         txt_resumen = ft.Text(size=12, weight=ft.FontWeight.W_600, color=ft.Colors.BLUE_900)
 
         def render_detalle():
@@ -247,7 +247,7 @@ def build_history_view(page: ft.Page, viewmodel):
                         padding=8,
                         content=txt_resumen,
                     ),
-                    lv_items,
+                    ft.Container(height=280, content=lv_items),
                 ], spacing=8),
             ),
             actions=[
@@ -361,8 +361,15 @@ def build_history_view(page: ft.Page, viewmodel):
         def confirmar(ev):
             viewmodel.cerrar_semana()
             page.pop_dialog()
-            refresh()
-            show_snack(page, "Semana cerrada. Quedó guardada en el historial semanal y diario.")
+            semanas_rest = viewmodel.get_cierres_semanales()
+            hoy_ym_chk = datetime.date.today().strftime("%Y-%m")
+            hay_mes_prev = any((s.fecha or "")[:7] < hoy_ym_chk for s in semanas_rest if len(s.fecha or "") >= 7)
+            if len(semanas_rest) >= 4 or hay_mes_prev:
+                refresh()
+                open_cerrar_mes_dialog(None, auto_4_semanas=True)
+            else:
+                refresh()
+                show_snack(page, "Semana cerrada. Quedó guardada en el historial semanal y diario.")
 
         dlg = ft.AlertDialog(
             modal=True,
@@ -378,7 +385,7 @@ def build_history_view(page: ft.Page, viewmodel):
         page.show_dialog(dlg)
         page.update()
 
-    def open_cerrar_mes_dialog(e):
+    def open_cerrar_mes_dialog(e=None, auto_4_semanas: bool = False):
         semanas_activas = viewmodel.get_cierres_semanales()
         ventas_ruta = viewmodel.get_totales_semana_actual()
         porc = viewmodel.porcentaje_comision
@@ -510,6 +517,20 @@ def build_history_view(page: ft.Page, viewmodel):
                 f"Mes '{cierre_m.periodo}' cerrado ({cierre_m.cantidad_semanas} sem. · {format_ars(cierre_m.total_bruto)}).",
             )
 
+        auto_banner = ft.Container(
+            visible=bool(auto_4_semanas),
+            bgcolor=ft.Colors.ORANGE_50,
+            border=ft.Border.all(1, ft.Colors.ORANGE_300),
+            border_radius=8,
+            padding=8,
+            content=ft.Text(
+                "Completaste 4 semanas! Revisá tu Ganancia Mensual Estimativa y cerrá el mes para arrancar limpio.",
+                size=11,
+                weight=ft.FontWeight.BOLD,
+                color=ft.Colors.ORANGE_900,
+            ),
+        )
+
         dlg_mes = ft.AlertDialog(
             modal=True,
             title=ft.Row([
@@ -519,6 +540,7 @@ def build_history_view(page: ft.Page, viewmodel):
             content=ft.Container(
                 width=360,
                 content=ft.Column([
+                    auto_banner,
                     tf_periodo,
                     ft.Text("Semanas a incluir en este mes:", size=12, weight=ft.FontWeight.BOLD),
                     ft.Column(week_checks, spacing=2) if week_checks else ft.Text("No hay semanas cerradas previas.", size=11, color=ft.Colors.GREY_600),
@@ -587,14 +609,29 @@ def build_history_view(page: ft.Page, viewmodel):
 
         porc = viewmodel.porcentaje_comision
         ventas_semana = viewmodel.get_totales_semana_actual()
-        ventas_historico = viewmodel.get_historico_mes()
-        ventas_mes = ventas_semana + ventas_historico
         semanas_activas_dash = viewmodel.get_cierres_semanales()
+        meses_auto = viewmodel.get_resumen_mensual_por_ganancia()
 
+        hoy_ym = datetime.date.today().strftime("%Y-%m")
+        mes_actual = next(
+            (m for m in meses_auto if m["ym"] == hoy_ym),
+            {
+                "ym": hoy_ym,
+                "periodo": f"{MESES_ES.get(datetime.date.today().month, hoy_ym)} {datetime.date.today().year}",
+                "preventa_bruto": 0.0,
+                "efectivo_bruto": 0.0,
+                "sin_iva": 0.0,
+                "ganancia_bolsillo": 0.0,
+                "dias_trabajados": 0,
+                "dias_con_fact_real": 0,
+                "clientes_compraron": 0,
+            },
+        )
+        ventas_mes = float(mes_actual["efectivo_bruto"] or 0.0)
         sin_iva_semana = calcular_neto_sin_iva(ventas_semana)
         neto_semana = calcular_ganancia_neta(ventas_semana, porc)
-        sin_iva_mes = calcular_neto_sin_iva(ventas_mes)
-        neto_mes = calcular_ganancia_neta(ventas_mes, porc)
+        sin_iva_mes = float(mes_actual["sin_iva"] or 0.0)
+        neto_mes = float(mes_actual["ganancia_bolsillo"] or 0.0)
 
         obj_semanal = viewmodel.objetivo_diario * 5
         obj_mensual = obj_semanal * 4
@@ -608,13 +645,12 @@ def build_history_view(page: ft.Page, viewmodel):
             return r.facturado_real if (r.facturado_real and r.facturado_real > 0) else r.total_bruto
         mejor_dia = max(dias_con_ventas, key=_efectivo_dia) if dias_con_ventas else None
 
-        hoy_ym = datetime.date.today().strftime("%Y-%m")
         tiene_mes_anterior = any((s.fecha or "")[:7] < hoy_ym for s in semanas_activas_dash if len(s.fecha or "") >= 7)
         aviso_mes_txt = ""
         if tiene_mes_anterior:
-            aviso_mes_txt = "Tenés semanas de un mes anterior mezcladas en el acumulado. Tocá 'Cerrar Mes' para separar períodos."
+            aviso_mes_txt = "Tenés semanas cerradas de un mes anterior pendientes de archivar. Tocá 'Cerrar Mes' para ordenar tus cierres."
         elif len(semanas_activas_dash) >= 4:
-            aviso_mes_txt = f"Ya acumulaste {len(semanas_activas_dash)} semanas en este período. Podes tocar 'Cerrar Mes' para liquidar el estimativo."
+            aviso_mes_txt = f"Ya acumulaste {len(semanas_activas_dash)} semanas en este período. Podes tocar 'Cerrar Mes' para archivar tu cierre mensual."
 
         dash_controls = [
             ft.Row([
@@ -628,8 +664,9 @@ def build_history_view(page: ft.Page, viewmodel):
 
             ft.Divider(height=8),
 
-            ft.Text(f"Mes Acumulado (Bruto): {format_ars(ventas_mes)} / {format_ars(obj_mensual)}", weight=ft.FontWeight.BOLD, size=14),
-            ft.Text(f"Sin IVA (÷1.21): {format_ars(sin_iva_mes)}  ·  Bolsillo ({porc:g}%): {format_ars(neto_mes)}", size=12, color=ft.Colors.GREEN_800, weight=ft.FontWeight.W_600),
+            ft.Text(f"Mes en Curso · {mes_actual['periodo']} (Estimativo): {format_ars(ventas_mes)} / {format_ars(obj_mensual)}", weight=ft.FontWeight.BOLD, size=14, color=ft.Colors.PURPLE_900),
+            ft.Text(f"Sin IVA (÷1.21): {format_ars(sin_iva_mes)}  ·  Ganancia Bolsillo ({porc:g}%): {format_ars(neto_mes)}", size=12, color=ft.Colors.GREEN_800, weight=ft.FontWeight.W_700),
+            ft.Text("Estimativo (sujeto a stock y facturación real de empresa)", size=10, color=ft.Colors.GREY_600, italic=True),
             ft.ProgressBar(value=prog_mes, height=10, border_radius=5, color=ft.Colors.PURPLE_500, bgcolor=ft.Colors.PURPLE_100),
         ]
         if aviso_mes_txt:
@@ -987,12 +1024,12 @@ def build_history_view(page: ft.Page, viewmodel):
                         )
                     )
         else:
-            # Vista Por Mes
+            # Vista Por Mes: Ganancia Mensual Automática separada por mes + Cierres de 4 Semanas Archivados
             content_col.controls.append(
                 ft.Row([
-                    ft.Text("Historial por Mes (Cierres Mensuales)", weight=ft.FontWeight.BOLD, size=14, color=ft.Colors.PURPLE_900, expand=True),
+                    ft.Text("Ganancia Mensual por Período", weight=ft.FontWeight.BOLD, size=14, color=ft.Colors.PURPLE_900, expand=True),
                     ft.ElevatedButton(
-                        "+ Cerrar Mes",
+                        "+ Cerrar Mes (4 Sem.)",
                         icon=ft.Icons.CALENDAR_MONTH,
                         bgcolor=ft.Colors.PURPLE_700,
                         color=ft.Colors.WHITE,
@@ -1000,24 +1037,69 @@ def build_history_view(page: ft.Page, viewmodel):
                     ),
                 ], vertical_alignment=ft.CrossAxisAlignment.CENTER)
             )
+
+            for ma in meses_auto:
+                es_actual_m = (ma["ym"] == hoy_ym)
+                br_prev = float(ma["preventa_bruto"] or 0.0)
+                br_efec = float(ma["efectivo_bruto"] or 0.0)
+                lineas_m = [
+                    f"{ma['dias_trabajados']} días trabajados · {ma['clientes_compraron']} compras",
+                    f"Bruto Preventa: {format_ars(br_prev)}",
+                ]
+                if ma["dias_con_fact_real"] > 0 and abs(br_efec - br_prev) > 0.01:
+                    lineas_m.append(f"Con Facturado Real ({ma['dias_con_fact_real']} d.): {format_ars(br_efec)}")
+                lineas_m.append(f"Sin IVA (÷1.21): {format_ars(ma['sin_iva'])}")
+                lineas_m.append("Estimativo (sujeto a faltantes de stock / facturación real)")
+
+                content_col.controls.append(
+                    ft.Container(
+                        bgcolor=ft.Colors.PURPLE_50 if es_actual_m else ft.Colors.WHITE,
+                        border=ft.Border.all(1.5 if es_actual_m else 1, ft.Colors.PURPLE_400 if es_actual_m else ft.Colors.GREY_300),
+                        border_radius=10,
+                        padding=12,
+                        content=ft.Column([
+                            ft.Row([
+                                ft.Text(
+                                    f"{ma['periodo']}" + (" (En Curso)" if es_actual_m else ""),
+                                    weight=ft.FontWeight.BOLD,
+                                    size=15,
+                                    color=ft.Colors.PURPLE_900,
+                                    expand=True,
+                                ),
+                                ft.Text(
+                                    f"Ganancia ({porc:g}%): {format_ars(ma['ganancia_bolsillo'])}",
+                                    weight=ft.FontWeight.BOLD,
+                                    size=14,
+                                    color=ft.Colors.GREEN_800,
+                                ),
+                            ]),
+                            ft.Text("\n".join(lineas_m), size=11, color=ft.Colors.BLUE_GREY_800),
+                        ], spacing=4),
+                    )
+                )
+
+            content_col.controls.append(ft.Divider(height=10))
+            content_col.controls.append(
+                ft.Text("Cierres de Mes Archivados (4 Semanas)", weight=ft.FontWeight.BOLD, size=13, color=ft.Colors.BLUE_GREY_800)
+            )
             meses = viewmodel.get_cierres_mensuales()
             if not meses:
                 content_col.controls.append(
                     ft.Container(
-                        padding=20,
+                        padding=16,
                         bgcolor=ft.Colors.WHITE,
                         border_radius=10,
                         border=ft.Border.all(1, ft.Colors.GREY_200),
                         content=ft.Column([
-                            ft.Icon(ft.Icons.CALENDAR_MONTH, size=38, color=ft.Colors.GREY_400),
-                            ft.Text("Todavía no cerraste ningún mes.", color=ft.Colors.GREY_600, weight=ft.FontWeight.W_500),
+                            ft.Icon(ft.Icons.CALENDAR_MONTH, size=32, color=ft.Colors.GREY_400),
+                            ft.Text("Todavía no archivaste un cierre manual de 4 semanas.", color=ft.Colors.GREY_600, size=12, weight=ft.FontWeight.W_500),
                             ft.Text(
-                                "Cuando completes 4 semanas o cambie el mes, tocá 'Cerrar Mes' para separar períodos sin mezclar acumulados.",
-                                size=12,
+                                "Cuando completes 4 semanas o cambie el mes, tocá '+ Cerrar Mes (4 Sem.)' arriba para guardar una foto oficial del período.",
+                                size=11,
                                 color=ft.Colors.GREY_500,
                                 text_align=ft.TextAlign.CENTER,
                             ),
-                        ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6),
+                        ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=4),
                     )
                 )
             else:

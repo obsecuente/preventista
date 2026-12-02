@@ -1917,7 +1917,8 @@ class ClientRepository:
             ''', (now_str,))
 
         total_preventa = round(sum_semanas + sum_ruta, 2)
-        total_bruto_est = round(max(0.0, total_preventa + float(ajuste_facturado_real or 0.0)), 2)
+        real_clean = round(float(ajuste_facturado_real or 0.0), 2)
+        total_bruto_est = real_clean if real_clean > 0 else total_preventa
         total_neto_est = calcular_ganancia_neta(total_bruto_est, porcentaje_comision)
         total_sin_iva = calcular_neto_sin_iva(total_bruto_est)
         periodo_clean = (periodo or "").strip() or f"Mes cerrado {today[:7]}"
@@ -1944,6 +1945,129 @@ class ClientRepository:
             total_neto=total_neto_est,
             detalle=detalle_str,
         )
+
+    def get_resumen_mensual_por_ganancia(self, porcentaje_comision: float = 5.0) -> List[dict]:
+        """
+        Calcula la ganancia estimada y ventas separadas por mes calendario (YYYY-MM),
+        evitando que se mezclen las ventas de un mes (ej. Noviembre) con otro (ej. Diciembre).
+        """
+        meses_es = {
+            1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril",
+            5: "Mayo", 6: "Junio", 7: "Julio", 8: "Agosto",
+            9: "Septiembre", 10: "Octubre", 11: "Noviembre", 12: "Diciembre",
+        }
+        hoy_str = self._today_str()
+        hoy_ym = hoy_str[:7]
+
+        resumenes_dia = self.get_resumen_por_dias(limit=400, porcentaje_comision=porcentaje_comision)
+        por_mes_fecha: dict = {}
+        for r in resumenes_dia:
+            f = (r.fecha or "")[:10]
+            if len(f) < 7:
+                continue
+            ym = f[:7]
+            d_map = por_mes_fecha.setdefault(ym, {})
+            d_rec = d_map.setdefault(
+                f,
+                {"prev": 0.0, "fact_real": 0.0, "compras": 0, "no_comp": 0},
+            )
+            d_rec["prev"] += float(r.total_bruto or 0.0)
+            d_rec["compras"] += int(r.clientes_compraron or 0)
+            d_rec["no_comp"] += int(r.clientes_no_compraron or 0)
+            if r.facturado_real is not None and float(r.facturado_real) > 0:
+                d_rec["fact_real"] = float(r.facturado_real)
+
+        conn = self._conn()
+        cursor = conn.cursor()
+
+        # Incluir cualquier facturacion_diaria sin fila en ventas_diarias
+        cursor.execute("SELECT fecha, facturado_real FROM facturacion_diaria WHERE COALESCE(facturado_real, 0) > 0")
+        for r in cursor.fetchall():
+            f = (r["fecha"] or "")[:10]
+            if len(f) < 7:
+                continue
+            ym = f[:7]
+            d_map = por_mes_fecha.setdefault(ym, {})
+            d_rec = d_map.setdefault(f, {"prev": 0.0, "fact_real": 0.0, "compras": 0, "no_comp": 0})
+            if d_rec["fact_real"] <= 0:
+                d_rec["fact_real"] = float(r["facturado_real"] or 0.0)
+
+        # Incluir ventas en tarjetas activas de hoy solo si aún no figuran en ventas_diarias
+        cursor.execute("SELECT id, dia_semana, importe_venta FROM clientes WHERE estado_visita = 'COMPRO' AND importe_venta > 0")
+        for row in cursor.fetchall():
+            cursor.execute(
+                "SELECT id FROM ventas_diarias WHERE cliente_id = ? AND dia_semana = ? AND fecha >= date('now', '-7 days')",
+                (row["id"], row["dia_semana"]),
+            )
+            if not cursor.fetchone():
+                d_map = por_mes_fecha.setdefault(hoy_ym, {})
+                d_rec = d_map.setdefault(hoy_str, {"prev": 0.0, "fact_real": 0.0, "compras": 0, "no_comp": 0})
+                d_rec["prev"] += float(row["importe_venta"] or 0.0)
+                d_rec["compras"] += 1
+
+        # Incluir semanas cargadas manualmente ("YYYY-MM-DD | Semana X") en meses sin registros diarios
+        cursor.execute(
+            "SELECT fecha, total_bruto FROM cierres_historicos WHERE tipo IN ('SEMANA', 'SEMANA_ARCHIVADA') AND fecha LIKE '% | %'"
+        )
+        manual_por_ym: dict = {}
+        for r in cursor.fetchall():
+            f_str = (r["fecha"] or "").strip()
+            if len(f_str) >= 7 and f_str[4] == "-":
+                ym = f_str[:7]
+                manual_por_ym[ym] = manual_por_ym.get(ym, 0.0) + float(r["total_bruto"] or 0.0)
+
+        conn.close()
+
+        yms = sorted(set(por_mes_fecha.keys()) | set(manual_por_ym.keys()) | {hoy_ym}, reverse=True)
+        resultado: List[dict] = []
+        for ym in yms:
+            d_map = por_mes_fecha.get(ym, {})
+            prev_mes = 0.0
+            efec_mes = 0.0
+            dias_trab = 0
+            dias_real = 0
+            compras_mes = 0
+            for d_rec in d_map.values():
+                p_dia = d_rec["prev"]
+                fr_dia = d_rec["fact_real"]
+                ef_dia = fr_dia if fr_dia > 0 else p_dia
+                prev_mes += p_dia
+                efec_mes += ef_dia
+                compras_mes += d_rec["compras"]
+                if fr_dia > 0:
+                    dias_real += 1
+                if p_dia > 0 or fr_dia > 0 or d_rec["no_comp"] > 0:
+                    dias_trab += 1
+
+            manual_extra = manual_por_ym.get(ym, 0.0)
+            if prev_mes <= 0 and efec_mes <= 0 and manual_extra > 0:
+                prev_mes = manual_extra
+                efec_mes = manual_extra
+
+            prev_mes = round(prev_mes, 2)
+            efec_mes = round(efec_mes, 2)
+            sin_iva = calcular_neto_sin_iva(efec_mes)
+            ganancia = calcular_ganancia_neta(efec_mes, porcentaje_comision)
+
+            try:
+                yr_s, mo_s = ym.split("-")
+                periodo_lbl = f"{meses_es.get(int(mo_s), mo_s)} {yr_s}"
+            except Exception:
+                periodo_lbl = ym
+
+            resultado.append({
+                "ym": ym,
+                "periodo": periodo_lbl,
+                "preventa_bruto": prev_mes,
+                "efectivo_bruto": efec_mes,
+                "sin_iva": sin_iva,
+                "ganancia_bolsillo": ganancia,
+                "dias_trabajados": dias_trab,
+                "dias_con_fact_real": dias_real,
+                "clientes_compraron": compras_mes,
+            })
+
+        return resultado
 
     def get_cierres_mensuales(self) -> List[CierreMensual]:
         conn = self._conn()

@@ -29,6 +29,14 @@ def main(page: ft.Page):
         repo = ClientRepository()
         viewmodel = PreventaViewModel(repo)
 
+        # Pre-registrar FilePicker al inicio para que Android lo tenga montado antes del primer toque
+        if not isinstance(getattr(page, "data", None), dict):
+            page.data = {}
+        pdf_picker = ft.FilePicker()
+        page.data["pdf_picker"] = pdf_picker
+        if hasattr(page, "services") and pdf_picker not in page.services:
+            page.services.append(pdf_picker)
+
         tabs_titles = [
             f"Ruta · {viewmodel.dia_actual}",
             "Historial y Finanzas",
@@ -127,11 +135,12 @@ def main(page: ft.Page):
         )
 
         async def _delayed_shared_pdf_check():
-            try:
-                await asyncio.sleep(0.35)
-                check_shared_pdfs(page, viewmodel)
-            except Exception:
-                pass
+            for delay in (0.25, 0.80, 1.60):
+                try:
+                    await asyncio.sleep(delay)
+                    check_shared_pdfs(page, viewmodel)
+                except Exception:
+                    pass
 
         def on_lifecycle(e):
             try:

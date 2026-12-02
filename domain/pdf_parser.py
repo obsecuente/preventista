@@ -156,10 +156,14 @@ def _parse_single_order_chunk(chunk: str, fecha_global: str = "") -> Dict[str, A
         nombre_comercio = nombre_raw or comercio_raw
         nombre_cliente = comercio_raw if nombre_raw else ""
 
-    # Detección automática de comprobante VISITA (no compró) en tabla o cuerpo
+    # Detección automática de comprobante VISITA (no compró):
+    # Cubre "10000 *******VISITA*******", palabra VISITA / SIN COMPRA, o cualquier comprobante en $0,00 con pedido/cliente
+    tiene_palabra_visita = bool(
+        re.search(r"\bVISITA\b|\*{2,}\s*VISITA\s*\*{2,}|\bSIN\s+COMPRA\b", sin_footer, re.IGNORECASE)
+    )
     es_visita = bool(
-        total_pedido <= 0.001
-        and re.search(r"\*{2,}\s*VISITA\s*\*{2,}|\b10000\s+\*?\s*VISITA\b", chunk, re.IGNORECASE)
+        total_pedido <= 0.01
+        and (tiene_palabra_visita or bool(numero_pedido or codigo_cliente or nombre_comercio or nombre_cliente))
     )
 
     # Clasificación según Tipo de comprobante en Sistemas Ceibo:

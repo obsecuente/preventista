@@ -477,6 +477,9 @@ class PreventaViewModel:
     def get_cierres_mensuales(self) -> List[CierreMensual]:
         return self.repository.get_cierres_mensuales()
 
+    def get_resumen_mensual_por_ganancia(self) -> List[dict]:
+        return self.repository.get_resumen_mensual_por_ganancia(self.porcentaje_comision)
+
     def eliminar_cierre_mensual(self, mes_id: int):
         self.repository.eliminar_cierre_mensual(mes_id)
         self.notificar_cambios()

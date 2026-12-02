@@ -20,7 +20,8 @@ from presentation.helpers import (
     show_snack,
 )
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
+APP_BUILD = 211
 GITHUB_OWNER = "obsecuente"
 GITHUB_REPO = "preventista"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
@@ -37,6 +38,16 @@ def _parse_version_tuple(tag: str):
     while len(nums) < 3:
         nums.append(0)
     return tuple(nums[:3])
+
+
+def _is_tag_newer(tag_name: str) -> bool:
+    major, minor, last = _parse_version_tuple(tag_name)
+    cur_major, cur_minor, cur_patch = _parse_version_tuple(APP_VERSION)
+    if (major, minor) != (cur_major, cur_minor):
+        return (major, minor) > (cur_major, cur_minor)
+    if last >= 100:
+        return last > APP_BUILD
+    return last > cur_patch
 
 
 def fetch_latest_release_info(timeout: int = 6) -> dict:
@@ -57,15 +68,24 @@ def fetch_latest_release_info(timeout: int = 6) -> dict:
     body = (data.get("body") or "").strip()
 
     apk_url = DIRECT_APK_URL
+    fallback_apk = ""
     for asset in data.get("assets", []):
         name = (asset.get("name") or "").lower()
-        if name.endswith(".apk") and asset.get("browser_download_url"):
-            apk_url = asset["browser_download_url"]
+        dl = asset.get("browser_download_url") or ""
+        if not (name.endswith(".apk") and dl):
+            continue
+        if name.startswith("preventista-v"):
+            apk_url = dl
             break
+        if not fallback_apk:
+            fallback_apk = dl
+    else:
+        if fallback_apk:
+            apk_url = fallback_apk
 
     is_newer = False
     if tag_name and tag_name.lower() != "latest":
-        is_newer = _parse_version_tuple(tag_name) > _parse_version_tuple(APP_VERSION)
+        is_newer = _is_tag_newer(tag_name)
 
     return {
         "ok": True,
@@ -81,7 +101,7 @@ def fetch_latest_release_info(timeout: int = 6) -> dict:
 def build_system_view(page: ft.Page, viewmodel):
     ota_state = {"apk_url": DIRECT_APK_URL, "checking": False}
     txt_ota_status = ft.Text(
-        f"Versión instalada: v{APP_VERSION}\nTocá 'Buscar Actualización' para descargar directo sin LocalSend.",
+        f"Versión instalada: v{APP_VERSION} (Build #{APP_BUILD})\nTocá 'Buscar Actualización' para descargar directo sin LocalSend.",
         size=12,
         color=ft.Colors.BLUE_GREY_800,
     )

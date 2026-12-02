@@ -732,6 +732,79 @@ Total: 45770,97
         self.assertEqual(len(tramos), 2)
         self.assertIn("google.com/maps/dir/", tramos[0][1])
 
+    def test_13_lote_12_pdfs_visita_flexible_y_ganancia_mensual_separada(self):
+        # 1. PDF con Total 0,00 SIN palabra ***VISITA*** igual debe detectarse como es_visita=True (NO_COMPRO)
+        txt_zero_sin_asteriscos = """PEDIDO Nro: 2601 Fecha: 02/12/26
+Codigo de cliente: 55112233
+Nombre: DESPENSA EL CRUCE
+Comercio: GOMEZ ANA
+Direccion: SAN MARTIN 450
+Provincia: Neuquen - Centenario
+Tipo: C
+Total: 0,00"""
+        p_zero = parse_pedidos_text(txt_zero_sin_asteriscos)[0]
+        self.assertTrue(p_zero["es_visita"])
+        self.assertEqual(p_zero["modalidad_sugerida"], "NO_COMPRO")
+        self.assertAlmostEqual(p_zero["total_pedido"], 0.0)
+
+        # 2. Lote de 12 PDFs variados (Tipo A, Tipo C, Tipo R, visitas $0 y fuera de ruta)
+        vm = PreventaViewModel(self.repo)
+        vm.cambiar_dia("MIERCOLES")
+        items_12 = []
+        for idx in range(1, 13):
+            es_v = (idx % 4 == 0)  # 3 visitas, 9 ventas
+            tipo_mod = "CUENTA_CORRIENTE" if (idx % 3 == 0 and not es_v) else "CONTADO"
+            items_12.append({
+                "seleccionado": True,
+                "nombre_comercio": f"Comercio Lote {idx}",
+                "nombre_cliente": f"Titular {idx}",
+                "codigo_cliente": f"8800{idx:02d}",
+                "direccion": f"Calle {idx}00",
+                "direccion_completa": f"Calle {idx}00, Centenario, Neuquen",
+                "importe_total": 0.0 if es_v else float(idx * 10000),
+                "modalidad_pago": "NO_COMPRO" if es_v else tipo_mod,
+                "numero_pedido": f"77{idx:02d}",
+                "es_visita": es_v,
+                "motivo_visita": "Visita sin pedido",
+            })
+        res_12 = vm.cargar_lote_pedidos_pdf(items_12, dia_destino="MIERCOLES")
+        self.assertEqual(res_12["ventas"], 9)
+        self.assertEqual(res_12["visitas"], 3)
+        self.assertEqual(res_12["nuevos"], 12)
+
+        # 3. Separación automática Noviembre vs Diciembre en ganancia mensual + cerrar_mes con Facturado Real
+        lunes_c = self.repo.get_clientes_por_dia("LUNES")[0]
+        martes_c = self.repo.get_clientes_por_dia("MARTES")[0]
+        # Noviembre: 2026-11-20 ($1.000.000) y 2026-11-25 ($500.000 preventa, $450.000 real)
+        self.repo.registrar_visita_venta(lunes_c.id, 1000000.0, "CONTADO", 0.0, 5.0, fecha_override="2026-11-20")
+        self.repo.registrar_visita_venta(martes_c.id, 500000.0, "CONTADO", 0.0, 5.0, fecha_override="2026-11-25")
+        self.repo.guardar_facturado_real_dia("2026-11-25", "MARTES", 450000.0)
+        # Diciembre: 2026-12-01 ($800.000)
+        self.repo.registrar_visita_venta(lunes_c.id, 800000.0, "CONTADO", 0.0, 5.0, fecha_override="2026-12-01")
+
+        mensuales = vm.get_resumen_mensual_por_ganancia()
+        por_ym = {m["ym"]: m for m in mensuales}
+        self.assertIn("2026-11", por_ym)
+        self.assertIn("2026-12", por_ym)
+        # Noviembre separado (1.000.000 + 450.000 = 1.450.000) y NO mezclado con Diciembre
+        self.assertAlmostEqual(por_ym["2026-11"]["preventa_bruto"], 1500000.0)
+        self.assertAlmostEqual(por_ym["2026-11"]["efectivo_bruto"], 1450000.0)
+        self.assertAlmostEqual(por_ym["2026-11"]["ganancia_bolsillo"], calcular_ganancia_neta(1450000.0, 5.0))
+        # Diciembre suma 800.000 + el lote cargado hoy en MIERCOLES (sin contar noviembre!)
+        self.assertLess(por_ym["2026-12"]["efectivo_bruto"], 1500000.0)
+
+        # Verificar que cerrar_mes con ajuste_facturado_real fija total_bruto = real (no suma encima)
+        sem_id = self.repo.guardar_cierre_semanal("Semana Test", 2000000.0, 5.0, fecha_override="2026-11-28")
+        cierre_nov = vm.cerrar_mes(
+            periodo="Noviembre Ajuste Real",
+            semana_ids=[sem_id],
+            incluir_ruta_actual=False,
+            ajuste_facturado_real=1850000.0,
+        )
+        self.assertAlmostEqual(cierre_nov.total_preventa, 2000000.0)
+        self.assertAlmostEqual(cierre_nov.total_bruto, 1850000.0)
+        self.assertAlmostEqual(cierre_nov.total_neto, calcular_ganancia_neta(1850000.0, 5.0))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

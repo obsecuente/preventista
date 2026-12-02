@@ -23,7 +23,7 @@ import zipfile
 
 REPO_OWNER = "obsecuente"
 REPO_NAME = "preventista"
-DEFAULT_VERSION = "2.1.0"
+DEFAULT_VERSION = "2.1.1"
 KEYSTORE_REL = os.path.join(".github", "keystore", "preventista.jks")
 KEYSTORE_PASS = "preventista2026"
 KEY_ALIAS = "upload"
@@ -350,6 +350,16 @@ def ensure_clean_site_packages(root_dir: str):
             shutil.rmtree(tmp_dst, ignore_errors=True)
         print("Limpiado build/site-packages previo para instalación fresca.")
 
+    for old_apk in glob.glob(os.path.join(root_dir, "build", "apk", "*.apk")):
+        try:
+            os.remove(old_apk)
+        except Exception:
+            pass
+
+    flutter_app_dir = os.path.join(root_dir, "build", "flutter", "app")
+    if os.path.exists(flutter_app_dir):
+        shutil.rmtree(flutter_app_dir, ignore_errors=True)
+
     for stamp_name in ("package", "template-1", "template-2"):
         stamp_path = os.path.join(root_dir, "build", ".hash", stamp_name)
         if os.path.exists(stamp_path):
@@ -436,6 +446,15 @@ def verify_apk_integrity(apk_path: str):
             missing_app = [m for m in required_app if m not in app_entries]
             if missing_app:
                 raise RuntimeError(f"APK inválido: faltan módulos en assets/app.zip: {missing_app}")
+            upd_bytes = az.read("presentation/updater.pyc")
+            dv_bytes = az.read("presentation/day_view.pyc")
+            repo_bytes = az.read("data/client_repository.pyc")
+            if b"2.1.1" not in upd_bytes:
+                raise RuntimeError("assets/app.zip contiene un updater.pyc desactualizado (no tiene 2.1.1).")
+            if b"open_pdf_batch_dialog" not in dv_bytes:
+                raise RuntimeError("assets/app.zip contiene un day_view.pyc desactualizado.")
+            if b"get_resumen_mensual_por_ganancia" not in repo_bytes:
+                raise RuntimeError("assets/app.zip no contiene get_resumen_mensual_por_ganancia.")
 
     root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(apk_path))))
     built_manifest = os.path.join(root_dir, "build", "flutter", "android", "app", "src", "main", "AndroidManifest.xml")
@@ -556,26 +575,33 @@ def publish_release(apk_path: str, tag_name: str, release_name: str, token: str)
             },
         )
         print(f"Release creado: {release.get('html_url')}")
-    else:
-        for asset in release.get("assets", []):
-            if asset.get("name") == "app-release.apk":
-                github_api(f"{base_api}/releases/assets/{asset['id']}", token, method="DELETE")
-                print("Asset app-release.apk anterior eliminado.")
+    versioned_asset_name = f"preventista-{tag_name}.apk"
+    target_names = [versioned_asset_name, "app-release.apk"]
 
-    upload_url = release["upload_url"].split("{")[0] + "?name=app-release.apk"
-    print(f"Subiendo {apk_path} ({os.path.getsize(apk_path) / (1024*1024):.1f} MB)...")
+    for asset in release.get("assets", []):
+        if asset.get("name") in target_names:
+            github_api(f"{base_api}/releases/assets/{asset['id']}", token, method="DELETE")
+            print(f"Asset anterior eliminado: {asset.get('name')}")
+
+    print(f"Subiendo {apk_path} ({os.path.getsize(apk_path) / (1024*1024):.1f} MB) como {target_names}...")
     with open(apk_path, "rb") as f:
         apk_bytes = f.read()
 
-    uploaded = github_api(
-        upload_url,
-        token,
-        method="POST",
-        payload=apk_bytes,
-        content_type="application/vnd.android.package-archive",
-    )
+    base_upload = release["upload_url"].split("{")[0]
+    urls_subidos = {}
+    for asset_name in target_names:
+        uploaded = github_api(
+            f"{base_upload}?name={urllib.parse.quote(asset_name)}",
+            token,
+            method="POST",
+            payload=apk_bytes,
+            content_type="application/vnd.android.package-archive",
+        )
+        urls_subidos[asset_name] = uploaded.get("browser_download_url")
+
     print("APK publicado con éxito:")
-    print("  Descarga directa:", uploaded.get("browser_download_url"))
+    print("  Descarga directa (única sin caché):", urls_subidos.get(versioned_asset_name))
+    print("  Descarga directa (compat):", urls_subidos.get("app-release.apk"))
     print("  Release URL:", release.get("html_url"))
 
 
